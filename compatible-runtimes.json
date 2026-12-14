@@ -50,6 +50,11 @@
       "ua_version": "0.9.15",
       "host_contract_version": 3,
       "image": "ghcr.io/enzimo/universal-agents@sha256:7d57edae3cf5be3b4081e1f5f9852f3e9654efae2b5f0b42b50dd86f99e74946"
+    },
+    {
+      "ua_version": "0.10.0",
+      "host_contract_version": 3,
+      "image": "ghcr.io/enzimo/universal-agents@sha256:ed8597cd421f0576080fa6451e4f6afea37652e9e729d74acc9bd78ac6621441"
     }
   ]
 }
