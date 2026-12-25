@@ -35,9 +35,15 @@ def load_contract(path: Path) -> dict:
 
 
 LAYOUT_PROBE = r'''
-import json, sys
+import importlib.util, json, sys
 from pathlib import Path
-from runtime_settings.instance_layout import InstanceLayout
+if (
+    importlib.util.find_spec('ua_kernel') is not None
+    and importlib.util.find_spec('ua_kernel.instance_layout') is not None
+):
+    from ua_kernel.instance_layout import InstanceLayout
+else:
+    from runtime_settings.instance_layout import InstanceLayout
 lock = json.loads(sys.argv[1])
 layout = InstanceLayout.at(lock['data_mount'])
 assert str(layout.instance_config_path) == lock['instance_config'], 'Instance config path changed'
@@ -80,8 +86,11 @@ assert len(calls) == 1, 'Provider did not resolve the imported sign-in'
 '''
 
 CONFIGURE_PROBE = r'''
-import json, sys
+import importlib.util, json, sys
 from pathlib import Path
+if importlib.util.find_spec('runtime_wiring') is not None:
+    from runtime_wiring import wire_cli_ports
+    wire_cli_ports()
 from assistant_gateway.onboarding_engine import (
     OnboardingTemplate, normalize_onboarding_answers, write_onboarded_instance)
 lock = json.loads(sys.argv[1])
