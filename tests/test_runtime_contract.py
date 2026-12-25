@@ -211,7 +211,7 @@ class ProbeScriptTests(unittest.TestCase):
         env["PYTHONNOUSERSITE"] = "1"
         env.pop("_TEST_UA_CLI_PORTS_WIRED", None)
         return subprocess.run(
-            [sys.executable, "-c", probe, json.dumps(lock), *extra_args],
+            [sys.executable, "-S", "-c", probe, json.dumps(lock), *extra_args],
             cwd=run_dir, env=env, capture_output=True, text=True, timeout=30, check=False,
         )
 
