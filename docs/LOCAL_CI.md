@@ -436,12 +436,18 @@ the existing 30 GiB reserve, including the WSL backing drive. These are retentio
 limits, not a filesystem quota during an active job. Each compiler cache also
 has a configurable sccache limit, 3 GiB by default. Expiry is enforced when the runner next handles work.
 
-Repositories and refs use separate hashed cache directories. Only main pushes
-and manual main builds share the main cache. Pull requests, feature branches,
-and release tags have separate scopes and never populate main's cache. There
+Repositories and refs use separate hashed cache directories. Main pushes,
+scheduled and manual main builds, and release-candidate tags (`vX.Y.Z-rc.N`)
+share the main cache. A release candidate is a signed tag on `main`; with a
+scope of its own, each one built from nothing. Pull requests, feature branches,
+and all other tags have separate scopes and never populate main's cache. There
 is one cache root per runner, with an ownership marker; unknown directories,
 symlinks and junctions are rejected before eviction. Never share this directory
 between runner processes or remove its ownership marker.
+
+Each cache's size is stored in its `entry.json` after the job that used it, and only
+that cache is measured again. Do not change files in a retained cache by hand; to make
+the runner measure one again, remove `bytes` from its `entry.json`.
 
 Each job starts a dedicated compiler-cache server and stops it before cleanup
 or eviction. Unix hosts use a socket inside job state. Windows reserves TCP
