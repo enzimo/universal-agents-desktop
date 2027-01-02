@@ -1795,3 +1795,30 @@ test("an intro that fails or is dismissed early never leaves the background blan
   assert.equal(early.held(), false);
   assert.deepEqual(early.reveals, []);
 });
+
+test("Escape behind the blocking Docker dialog never toggles expanded logs and Proceed returns focus", () => {
+  const ui = setup();
+  ui.elements.get("#expand-logs").click = () => ui.elements.get("#expand-logs").listeners.click();
+  ui.elements.get("#expand-logs").listeners.click();
+  assert.equal(ui.context.document.body.classList.contains("logs-expanded"), true);
+  ui.run('renderIntegration({workspace_available: true}); applyDockerState(false);');
+  assert.equal(ui.elements.get("#docker-gate").hidden, false);
+  // Pressing Escape while the blocking Docker dialog is showing must not collapse logs behind it.
+  ui.key("Escape");
+  assert.equal(ui.elements.get("#docker-gate").hidden, false);
+  assert.equal(ui.context.document.body.classList.contains("logs-expanded"), true);
+  // Clicking Proceed closes the dialog and returns keyboard focus to the launcher title.
+  ui.elements.get("#docker-proceed").listeners.click();
+  assert.equal(ui.elements.get("#docker-gate").hidden, true);
+  assert.equal(ui.run("document.activeElement"), ui.elements.get("#launcher-title"));
+});
+
+test("failed terminal GitHub sign-in updates registry status detail instead of staying stuck in progress", async () => {
+  const ui = setup({
+    begin_github_login: () => { throw new Error("gh missing"); },
+  });
+  await ui.elements.get("#registry-login").listeners.click();
+  assert.match(ui.elements.get("#registry-detail").textContent, /did not complete/i);
+  assert.doesNotMatch(ui.elements.get("#registry-detail").textContent, /five minutes/);
+  assert.equal(ui.elements.get("#notice").hidden, false);
+});

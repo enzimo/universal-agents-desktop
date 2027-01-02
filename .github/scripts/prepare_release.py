@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 import tomllib
@@ -16,6 +17,7 @@ WORKFLOWS = {
 }
 FORMATS = {".dmg": "macOS-universal", ".exe": "Windows-x64-setup",
            ".msi": "Windows-x64", ".deb": "Linux-x64", ".AppImage": "Linux-x64"}
+MAX_INSTALLER_BYTES = 256 * 1024**2
 
 
 def api(route: str) -> dict:
@@ -45,11 +47,17 @@ def assemble(archives: list[Path], output: Path, version: str) -> dict:
     for archive in archives:
         with zipfile.ZipFile(archive) as bundle:
             for item in bundle.infolist():
+                if stat.S_ISLNK(item.external_attr >> 16):
+                    raise ValueError(f"Refusing symlink member in release archive: {item.filename}")
                 for suffix in FORMATS:
                     if not item.is_dir() and item.filename.endswith(suffix):
-                        if item.file_size > 256 * 1024**2:
+                        if item.file_size > MAX_INSTALLER_BYTES:
                             raise ValueError("Installer exceeds the 256 MiB release limit")
-                        found[suffix].append(bundle.read(item))
+                        with bundle.open(item) as member:
+                            data = member.read(MAX_INSTALLER_BYTES + 1)
+                        if len(data) > MAX_INSTALLER_BYTES:
+                            raise ValueError("Installer exceeds the 256 MiB release limit")
+                        found[suffix].append(data)
     if any(len(values) != 1 for values in found.values()):
         raise ValueError(f"Expected exactly one installer per format: { {key: len(value) for key, value in found.items()} }")
     output.mkdir(parents=True, exist_ok=True)

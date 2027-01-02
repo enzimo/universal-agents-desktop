@@ -128,7 +128,7 @@ class UaSource:
             return False
         if result.returncode != 0:
             raise GhError(f"cannot look up UA tag {tag} ({_error_summary(result.stderr)})")
-        return True
+        return result.stdout.strip() == f"refs/tags/{tag}"
 
     def require_tag(self, tag: str) -> None:
         if not self.tag_exists(tag):
@@ -392,6 +392,8 @@ def check_change(base_text: str | None, head_text: str, contract: dict,
 
 def read_base_from_git(ref: str, head_path: Path) -> str | None:
     """Read the list at a git ref; None if the ref exists but has no list file."""
+    if not ref or ref.startswith("-"):
+        raise ValueError(f"invalid git ref: {ref}")
     repo = head_path.resolve().parent
     verify = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
                              f"{ref}^{{commit}}"], capture_output=True, text=True, check=False)

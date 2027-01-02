@@ -1,6 +1,9 @@
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    path::PathBuf,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
@@ -13,6 +16,15 @@ static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
 /// Explicitly opening chat must reset those views even when the path matches.
 pub fn needs_navigation(current: &Url, target: &Url) -> bool {
     current != target
+}
+
+/// Replaces the WebView profile/data directory for the native popup probe so
+/// probe downloads and cookies stay isolated from the shipping app profile.
+static DATA_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+
+/// Route probe webview data to `directory` instead of the default profile (probe only).
+pub fn use_data_directory(directory: PathBuf) {
+    let _ = DATA_DIRECTORY.set(directory);
 }
 
 /// Replaces the system browser for links that leave the app. Only the native
@@ -165,6 +177,9 @@ fn build_page(
             }
             downloads.handle(view.app_handle(), event)
         });
+    }
+    if let Some(directory) = DATA_DIRECTORY.get() {
+        builder = builder.data_directory(directory.clone());
     }
     if let Some(features) = features {
         builder = builder.window_features(features);

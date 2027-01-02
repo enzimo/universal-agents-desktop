@@ -11,6 +11,9 @@ use std::{
     time::Duration,
 };
 use tauri::{Manager, Url};
+use universal_agents_desktop_lib::download_probe::{
+    ProbeDownloadTargets, ProbeSaveDecision, ProbeSession,
+};
 
 /// Result bits: same-origin `_blank` link, deferred `about:blank` window,
 /// broker form in its own app window, external link sent to the browser.
@@ -23,28 +26,59 @@ const BLOB_DOWNLOAD: usize = 32;
 const CANCEL_DOWNLOAD: usize = 64;
 const ALL: usize =
     SAME_ORIGIN | DEFERRED | BROKER | EXTERNAL | HTTP_DOWNLOAD | BLOB_DOWNLOAD | CANCEL_DOWNLOAD;
-static DOWNLOAD_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+static DOWNLOAD_TARGETS: OnceLock<ProbeDownloadTargets> = OnceLock::new();
 
 fn save_download(name: &str) -> Option<std::path::PathBuf> {
     println!("Popup event: save requested for {name}");
-    match name {
-        "cancel.txt" => {
+    match DOWNLOAD_TARGETS.get().unwrap().resolve_destination(name) {
+        ProbeSaveDecision::Cancel => {
             PASSED.fetch_or(CANCEL_DOWNLOAD, Ordering::SeqCst);
             None
         }
-        "instance_config.yaml" | "team.env" => Some(DOWNLOAD_DIR.get().unwrap().join(name)),
-        _ => {
-            eprintln!("FAIL: unexpected download filename");
+        ProbeSaveDecision::Save(path) => Some(path),
+        ProbeSaveDecision::Unexpected(unexpected) => {
+            eprintln!("FAIL: unexpected download filename: {unexpected}");
             None
         }
     }
 }
+
 /// The three links that load inside the app; the external one must not leave
 /// an empty window behind.
 const EXPECTED_PAGES: usize = 3;
 const EXTERNAL_URL: &str = "https://example.invalid/external";
 
 static PASSED: AtomicUsize = AtomicUsize::new(0);
+
+/// Point WebView2's default download folder at an isolated empty per-run
+/// directory so pre-existing files in the Windows account's `Downloads` folder
+/// never cause Chromium to rename downloads before `DownloadStarting` runs.
+#[cfg(windows)]
+fn configure_download_dir(window: &tauri::WebviewWindow, dir: &std::path::Path) {
+    let normalized = dir.to_string_lossy();
+    let normalized = normalized
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&normalized)
+        .to_owned();
+    window
+        .with_webview(move |view| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_13;
+            use windows::core::{HSTRING, Interface};
+            let core = view
+                .controller()
+                .CoreWebView2()
+                .expect("probe CoreWebView2");
+            let profile = core
+                .cast::<ICoreWebView2_13>()
+                .expect("probe CoreWebView2_13")
+                .Profile()
+                .expect("probe CoreWebView2Profile");
+            profile
+                .SetDefaultDownloadFolderPath(&HSTRING::from(normalized.as_str()))
+                .expect("set isolated probe default download folder");
+        })
+        .expect("configure isolated probe download folder");
+}
 
 /// WebView2 limits successive automatic downloads without a user gesture.
 /// Send mouse input to each visible button, as a person does in setup. Merely
@@ -119,7 +153,11 @@ fn record_external(url: &Url) {
 }
 
 /// Answer each request on `listener` with the body `respond` returns for its path.
-fn serve(listener: TcpListener, respond: impl Fn(&str) -> String + Send + 'static) {
+fn serve(
+    listener: TcpListener,
+    download_filename: Option<String>,
+    respond: impl Fn(&str) -> String + Send + 'static,
+) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -128,10 +166,13 @@ fn serve(listener: TcpListener, respond: impl Fn(&str) -> String + Send + 'stati
             let request = String::from_utf8_lossy(&bytes[..size]);
             let path = request.split_whitespace().nth(1).unwrap_or("/");
             let body = respond(path);
-            let content_type = if path == "/download" {
-                "application/octet-stream\r\nContent-Disposition: attachment; filename=instance_config.yaml"
-            } else {
-                "text/html"
+            let content_type = match (path, &download_filename) {
+                ("/download", Some(filename)) => {
+                    format!(
+                        "application/octet-stream\r\nContent-Disposition: attachment; filename={filename}"
+                    )
+                }
+                _ => "text/html".to_owned(),
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -143,10 +184,23 @@ fn serve(listener: TcpListener, respond: impl Fn(&str) -> String + Send + 'stati
     });
 }
 
+fn exit_with_failsafe(handle: &tauri::AppHandle, code: i32) {
+    handle.exit(code);
+    // If the native event loop fails to unwind promptly, exit after a short
+    // grace period so CI never hangs waiting for a stuck window.
+    std::thread::sleep(Duration::from_secs(5));
+    std::process::exit(code);
+}
+
 fn main() {
-    let download_dir = tempfile::tempdir().unwrap();
-    DOWNLOAD_DIR.set(download_dir.path().to_path_buf()).unwrap();
+    let session = ProbeSession::new().expect("create isolated popup probe directory");
+    let targets = session.targets();
+    DOWNLOAD_TARGETS.set(targets.clone()).unwrap();
+    universal_agents_desktop_lib::webview::use_data_directory(
+        session.webview_data_dir().to_path_buf(),
+    );
     universal_agents_desktop_lib::webview::use_save_destination(save_download);
+
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let broker = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -154,7 +208,7 @@ fn main() {
 
     // UA's secure broker serves credential forms on its own port. The form
     // reports back to the Web UI server, since the two origins differ.
-    serve(broker, move |_path| {
+    serve(broker, None, move |_path| {
         format!(
             r#"<h1>Credential form</h1><script>
             (async () => {{
@@ -167,7 +221,10 @@ fn main() {
         )
     });
 
-    serve(listener, move |path| {
+    let http_filename = targets.http_filename().to_owned();
+    let blob_filename = targets.blob_filename().to_owned();
+    let cancel_filename = targets.cancel_filename().to_owned();
+    serve(listener, Some(http_filename.clone()), move |path| {
         if path == "/download" {
             "fixture: config\n".into()
         } else if path.starts_with("/event") {
@@ -238,9 +295,9 @@ fn main() {
               }}
               window.uaSmokeDownload = (kind) => {{
                 fetch('/event?download=' + kind);
-                if (kind === 'http') download('/download', 'instance_config.yaml');
-                if (kind === 'blob') download(URL.createObjectURL(new Blob(['FIXTURE=only\n'], {{type: 'text/plain'}})), 'team.env');
-                if (kind === 'cancel') download(URL.createObjectURL(new Blob(['cancel me'], {{type: 'text/plain'}})), 'cancel.txt');
+                if (kind === 'http') download('/download', '{http_filename}');
+                if (kind === 'blob') download(URL.createObjectURL(new Blob(['FIXTURE=only\n'], {{type: 'text/plain'}})), '{blob_filename}');
+                if (kind === 'cancel') download(URL.createObjectURL(new Blob(['cancel me'], {{type: 'text/plain'}})), '{cancel_filename}');
               }};
               if (!{native_gestures}) {{
                 setTimeout(() => window.uaSmokeDownload('http'), 7000);
@@ -256,24 +313,38 @@ fn main() {
 
     universal_agents_desktop_lib::webview::use_external_opener(record_external);
     let mut context = tauri::generate_context!();
+    context.config_mut().identifier = "com.universalagents.desktop.popup-smoke".into();
     context.config_mut().app.windows.clear();
-    tauri::Builder::default()
-        .plugin(tauri_plugin_log::Builder::new()
-            .level(log::LevelFilter::Debug)
-            .targets([tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout)
+
+    #[cfg(windows)]
+    let webview_downloads_dir = session.webview_downloads_dir().to_path_buf();
+
+    let app = tauri::Builder::default()
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .level(log::LevelFilter::Debug)
+                .targets([tauri_plugin_log::Target::new(
+                    tauri_plugin_log::TargetKind::Stdout,
+                )
                 .filter(|metadata| metadata.target().starts_with("universal_agents_desktop"))])
-            .build())
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![runtime_status])
         .setup(move |app| {
-            universal_agents_desktop_lib::webview::build_runtime_window(
+            let window = universal_agents_desktop_lib::webview::build_runtime_window(
                 app.handle(),
                 "webchat-smoke",
                 format!("http://127.0.0.1:{port}/").parse().unwrap(),
                 broker_port,
             )
             .unwrap();
+            #[cfg(windows)]
+            configure_download_dir(&window, &webview_downloads_dir);
+            #[cfg(not(windows))]
+            let _ = window;
+
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 for tick in 0..450 {
@@ -289,11 +360,11 @@ fn main() {
                     }
                     #[cfg(not(windows))]
                     let _ = tick;
-                    for (name, expected, bit) in [
-                        ("instance_config.yaml", "fixture: config\n", HTTP_DOWNLOAD),
-                        ("team.env", "FIXTURE=only\n", BLOB_DOWNLOAD),
+                    for (path, expected, bit) in [
+                        (targets.http_saved_path(), "fixture: config\n", HTTP_DOWNLOAD),
+                        (targets.blob_saved_path(), "FIXTURE=only\n", BLOB_DOWNLOAD),
                     ] {
-                        if std::fs::read_to_string(DOWNLOAD_DIR.get().unwrap().join(name)).ok().as_deref() == Some(expected) {
+                        if std::fs::read_to_string(path).ok().as_deref() == Some(expected) {
                             PASSED.fetch_or(bit, Ordering::SeqCst);
                         }
                     }
@@ -309,12 +380,13 @@ fn main() {
                             eprintln!(
                                 "FAIL: {pages} UA page windows are open (expected {EXPECTED_PAGES}); an external link left an empty window"
                             );
-                            std::process::exit(1);
+                            exit_with_failsafe(&handle, 1);
+                            return;
                         }
                         println!(
                             "PASS: popups share cookies and deny desktop commands; broker and external links follow policy; HTTP and blob downloads save exact contents and cancellation is handled"
                         );
-                        handle.exit(0);
+                        exit_with_failsafe(&handle, 0);
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(100));
@@ -323,10 +395,18 @@ fn main() {
                     "FAIL: popup check bitmask {} (expected {ALL})",
                     PASSED.load(Ordering::SeqCst)
                 );
-                std::process::exit(1);
+                exit_with_failsafe(&handle, 1);
             });
             Ok(())
         })
-        .run(context)
+        .build(context)
         .expect("native popup smoke app");
+
+    let exit_code = app.run_return(|_, _| {});
+    if let Err(error) = session.cleanup() {
+        eprintln!("WARN: popup probe temporary directory cleanup failed: {error}");
+    }
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
 }

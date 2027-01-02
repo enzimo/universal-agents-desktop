@@ -632,6 +632,7 @@ async function attemptPendingImport() {
     renderIntegration(await invoke("finish_openai_subscription"));
     renderStatus(await invoke("runtime_status"));
   } catch (error) {
+    elements.registryDetail.textContent = "GitHub sign-in did not complete. See the error above and try again.";
     showError(error);
   } finally {
     setBusy(false);
@@ -661,6 +662,7 @@ async function runLifecycle(command) {
     await refreshIntegration({ quiet: true });
     await refreshLogs({ quiet: true });
   } catch (error) {
+    elements.registryDetail.textContent = "GitHub sign-in did not complete. See the error above and try again.";
     showError(error);
   } finally {
     setBusy(false);
@@ -680,6 +682,7 @@ async function runIntegration(command) {
     renderStatus(await invoke("runtime_status"));
     await refreshLogs({ quiet: true });
   } catch (error) {
+    elements.registryDetail.textContent = "GitHub sign-in did not complete. See the error above and try again.";
     showError(error);
   } finally {
     setBusy(false);
@@ -723,6 +726,7 @@ elements.registryLogin.addEventListener("click", async () => {
     elements.registryDetail.textContent = "GitHub and image access verified. " + (latestStatus?.detail || "Runtime start requested.");
     await refreshIntegration({ quiet: true });
   } catch (error) {
+    elements.registryDetail.textContent = "GitHub sign-in did not complete. See the error above and try again.";
     showError(error);
   } finally {
     setBusy(false);
@@ -904,7 +908,7 @@ elements.downloadDiagnostics.addEventListener("click", async () => {
   } catch (error) {
     showError(error);
   } finally {
-    elements.downloadDiagnostics.disabled = false;
+    updateActionAvailability();
   }
 });
 elements.refreshExternalSkills.addEventListener("change", async () => {
@@ -959,6 +963,10 @@ document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || event.defaultPrevented) return;
   if (alwaysOnNoticeVisible()) {
     dismissAlwaysOnNotice();
+  } else if (dockerGateVisible) {
+    // The Docker prerequisite dialog is blocking until Proceed is chosen; keep
+    // Escape from acting on the inert launcher behind it.
+    return;
   } else if (updatesOpen()) {
     closeUpdates();
   } else if (document.body.classList.contains("logs-expanded")) {
@@ -1486,6 +1494,7 @@ elements.dockerProceed.addEventListener("click", () => {
   renderDockerGate();
   renderUpdateBadge();
   updateActionAvailability();
+  elements.launcherTitle.focus?.();
 });
 elements.openUpdates.addEventListener("click", openUpdates);
 elements.updateBadgeOpen.addEventListener("click", openUpdates);

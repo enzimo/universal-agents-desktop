@@ -20,6 +20,8 @@ const CONFIGURATION_LABEL: &str = "io.universal-agents.desktop.configuration";
 const REPLACEMENT_BACKUP_SUFFIX: &str = "-replacement-backup";
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const MAX_HEALTH_BYTES: u64 = 64 * 1024;
+const MIN_LOG_TAIL: usize = 10;
+const MAX_LOG_TAIL: usize = 5_000;
 /// Recent log lines searched for UA's own explanation of a refused start.
 const STARTUP_FAILURE_LOG_TAIL: usize = 200;
 const MAX_STARTUP_REASON_CHARS: usize = 600;
@@ -603,6 +605,8 @@ impl<R: CommandRunner> RuntimeManager<R> {
             ContainerPresence::Present(container) => match self.classify_container(&container)? {
                 ContainerReconciliation::Current => {
                     if !container.state.running {
+                        check_port_available(self.runtime_lock.container_ports.web)?;
+                        check_port_available(self.runtime_lock.container_ports.broker)?;
                         info!(
                             "starting managed Universal Agents container {}",
                             self.runtime_lock.container_name
@@ -680,7 +684,7 @@ impl<R: CommandRunner> RuntimeManager<R> {
             return Ok("Universal Agents has not created a container yet.".to_owned());
         };
         self.validate_replacement_candidate(&container)?;
-        let tail = requested_tail.clamp(20, 1_000);
+        let tail = requested_tail.clamp(MIN_LOG_TAIL, MAX_LOG_TAIL);
         let output = self.run_checked(&[
             "logs".to_owned(),
             "--tail".to_owned(),
@@ -2886,5 +2890,68 @@ mod tests {
 
         assert!(error.to_string().contains("auth.json is unavailable"));
         assert!(manager.runner.calls().is_empty());
+    }
+
+    #[test]
+    fn logs_respect_the_ui_tail_bounds_of_10_to_5000() {
+        let (_temp, manager) = manager_with(vec![
+            Ok(CommandOutput::success("27.0.0")),
+            Ok(CommandOutput::success(inspection_json(true, true))),
+            Ok(CommandOutput::success("line")),
+            Ok(CommandOutput::success("27.0.0")),
+            Ok(CommandOutput::success(inspection_json(true, true))),
+            Ok(CommandOutput::success("line")),
+            Ok(CommandOutput::success("27.0.0")),
+            Ok(CommandOutput::success(inspection_json(true, true))),
+            Ok(CommandOutput::success("line")),
+            Ok(CommandOutput::success("27.0.0")),
+            Ok(CommandOutput::success(inspection_json(true, true))),
+            Ok(CommandOutput::success("line")),
+        ]);
+
+        manager.logs(1).expect("clamp below minimum");
+        manager.logs(10).expect("minimum tail");
+        manager.logs(5_000).expect("maximum tail");
+        manager.logs(99_999).expect("clamp above maximum");
+
+        let tails: Vec<_> = manager
+            .runner
+            .calls()
+            .into_iter()
+            .filter(|args| args.first().map(String::as_str) == Some("logs"))
+            .map(|args| args[2].clone())
+            .collect();
+        assert_eq!(tails, ["10", "10", "5000", "5000"]);
+    }
+
+    #[test]
+    fn starting_stopped_container_checks_port_availability_before_docker_start() {
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind busy port");
+        let busy_port = busy.local_addr().expect("busy port").port();
+        let mut lock = runtime_lock();
+        lock.container_ports.web = busy_port;
+        let temp_dir = TempDir::new().expect("temp directory");
+        let runner = FakeRunner::with_outputs(vec![
+            Ok(CommandOutput::success("27.0.0")),
+            Ok(CommandOutput::success(inspection_json(true, false))),
+        ]);
+        let manager = RuntimeManager::new(
+            runner,
+            lock,
+            temp_dir.path().join("app-data"),
+            RuntimeConfiguration::default(),
+        )
+        .expect("manager");
+
+        let error = manager
+            .start()
+            .expect_err("busy port must stop start before docker start");
+
+        assert!(matches!(error, RuntimeError::PortInUse { port } if port == busy_port));
+        assert!(crate::guidance::is_guidance(&error.to_string()));
+        assert!(
+            manager.runner.calls().iter().all(|args| args[0] != "start"),
+            "docker start must not run when the port is already occupied"
+        );
     }
 }
