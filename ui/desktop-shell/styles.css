@@ -63,7 +63,7 @@
      control (UA: fading also destroys label contrast). */
   --disabled-fill: rgba(226, 232, 236, 0.78);
   --disabled-border: rgba(16, 32, 28, 0.16);
-  --disabled-ink: #5b6b70;
+  --disabled-ink: #4c5b61;
 
   /* Status meanings: green ready, amber transitional, neutral stopped, red
      error. Text labels always accompany the color. */
@@ -83,10 +83,11 @@
   --error-fill: #fee2e2;
   --error-ink: #991b1b;
   --error-border: #b91c1c;
-  /* Status words (no pill): dark enough for 4.5:1 on the light panes. */
+  /* Status words (no pill): dark enough for 4.5:1 on the light panes,
+     including over the darkest corner of the light background. */
   --tag-ready: #166534;
-  --tag-busy: #854d0e;
-  --tag-error: #b91c1c;
+  --tag-busy: #713f12;
+  --tag-error: #991b1b;
   --tag-neutral: #475569;
 
   --log-fill: #0b151b;
@@ -915,6 +916,7 @@ body.logs-expanded #logs {
 .icon-button:focus-visible,
 input:focus-visible,
 summary:focus-visible,
+a:focus-visible,
 .docs-link:focus-visible,
 pre:focus-visible {
   outline: 2px solid var(--focus);
@@ -947,6 +949,12 @@ pre:focus-visible {
 .icon-button:hover:not(:disabled) {
   border-color: var(--control-hover-border);
   background: var(--control-hover-fill);
+}
+
+.button-secondary:focus-visible:not(:disabled),
+.button-quiet:focus-visible:not(:disabled),
+.icon-button:focus-visible:not(:disabled) {
+  border-color: var(--control-hover-border);
 }
 
 .button-quiet {
@@ -1198,6 +1206,12 @@ input[role="switch"]:disabled {
   font-size: 13px;
 }
 
+.notice-success {
+  border-color: var(--ready-border);
+  color: var(--ready-ink);
+  background: var(--ready-fill);
+}
+
 .access-warning {
   margin: 0 0 12px;
   padding: 10px 11px;
@@ -1412,7 +1426,7 @@ body.docker-blocked .hero {
 }
 
 .update-badge.is-downloaded .update-badge-ring::after {
-  color: var(--status-ready);
+  color: var(--tag-ready);
   content: "\2713";
 }
 
@@ -2037,6 +2051,14 @@ body.docker-blocked .hero {
   }
 }
 
+@media (max-width: 680px) {
+  .logs-toolbar {
+    position: static;
+    justify-content: flex-start;
+    margin: 4px 0 10px;
+  }
+}
+
 @media (max-width: 500px) {
   .shell {
     width: calc(100% - 24px);
@@ -2106,6 +2128,12 @@ body.docker-blocked .hero {
   *::after {
     scroll-behavior: auto !important;
     transition: none !important;
+  }
+
+  .button:hover:not(:disabled),
+  .icon-button:hover:not(:disabled),
+  .update-badge:hover {
+    transform: none;
   }
 
   .update-badge.is-downloading .update-badge-ring,

@@ -54,7 +54,7 @@
           <div class="segmented" role="group" aria-label="Leave the launcher">
             <button id="quit-desktop-app" class="button button-secondary header-control" type="button"
               title="Quit the launcher only. Universal Agents keeps running in the background; open the launcher again to manage it.">Close</button>
-            <button id="stop-runtime-and-quit" class="button button-danger header-control" type="button"
+            <button id="stop-runtime-and-quit" class="button button-danger header-control" type="button" disabled
               title="Stop Universal Agents, then quit the launcher. Your workspace and data stay.">
               <span class="button-spinner" aria-hidden="true"></span>
               <span id="stop-and-quit-label">Quit</span>
@@ -77,7 +77,7 @@
       <!-- One progress row for installs, sign-in, restarts and updates, so the
            header buttons never move. -->
       <div id="operation-progress" class="operation-progress">
-        <progress id="operation-bar" aria-label="Runtime operation progress"></progress>
+        <progress id="operation-bar" aria-label="Runtime operation progress" aria-describedby="operation-detail"></progress>
         <p id="operation-detail" role="status" aria-live="polite">Preparing Universal Agents. Checking Docker and the installed runtime…</p>
         <p id="startup-note">On the first launch, the app downloads and installs Universal Agents. This can take several minutes. Keep this window open; setup will be available when it finishes.</p>
       </div>
@@ -166,9 +166,9 @@
               <p>Use a classic PAT with read:packages and access to the private package. Your organization may also require SSO authorization.</p>
               <form id="registry-form" class="registry-form">
                 <label for="registry-user">GitHub username</label>
-                <input id="registry-user" autocomplete="username" required maxlength="39" />
+                <input id="registry-user" autocomplete="username" spellcheck="false" autocapitalize="off" required maxlength="39" />
                 <label for="registry-token">Classic personal access token</label>
-                <input id="registry-token" type="password" autocomplete="off" spellcheck="false" required maxlength="4096" />
+                <input id="registry-token" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" required maxlength="4096" />
                 <button id="registry-pat" class="button button-primary" type="submit" title="Sign Docker in with this username and token, then start Universal Agents">Sign in and retry</button>
               </form>
             </details>
@@ -237,7 +237,7 @@
                   <svg class="tool-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14" /></svg>
                 </button>
               </div>
-              <pre id="logs" tabindex="0">Logs will appear after the runtime starts.</pre>
+              <pre id="logs" tabindex="0" role="region" aria-label="Recent runtime logs">Logs will appear after the runtime starts.</pre>
             </div>
           </details>
         </div>
@@ -285,7 +285,7 @@
 
     <!-- The most useful update item. It hides after 5 seconds or when dismissed,
          and shows again when the update moves to its next stage. -->
-    <div id="update-badge" class="update-badge" hidden>
+    <div id="update-badge" class="update-badge" role="region" aria-label="Update notification" hidden>
       <button id="update-badge-open" class="update-badge-open" type="button" aria-haspopup="dialog"
         aria-controls="updates-drawer" title="Open Updates">
         <span id="update-badge-ring" class="update-badge-ring" aria-hidden="true"></span>
@@ -343,7 +343,7 @@
                  acknowledgment below still asks the reader to open them. -->
             <details id="update-notes-section" class="collapsible review-notes">
               <summary><span>Release notes</span></summary>
-              <pre id="update-notes" class="release-notes" tabindex="0"></pre>
+              <pre id="update-notes" class="release-notes" tabindex="0" role="region" aria-label="Release notes"></pre>
             </details>
             <label class="toggle-row update-ack" for="update-ack">
               <span>I reviewed the release notes and migration instructions and am ready to restart UA.</span>

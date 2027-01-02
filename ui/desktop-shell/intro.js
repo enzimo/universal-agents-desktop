@@ -170,7 +170,16 @@
   }
 
   function onKey(event) {
-    if (state !== "open" || DISMISS_KEYS.indexOf(event.key) < 0) return;
+    if (state !== "open") return;
+    if (event.key === "Tab") {
+      // Keep keyboard focus inside the modal intro overlay and off the
+      // still-hidden button until it appears.
+      event.preventDefault();
+      var focusTarget = overlay && overlay.classList.contains("show-begin") ? begin : overlay;
+      if (focusTarget && typeof focusTarget.focus === "function") focusTarget.focus();
+      return;
+    }
+    if (DISMISS_KEYS.indexOf(event.key) < 0) return;
     // Keep Enter and Space from also activating whatever has focus.
     event.preventDefault();
     dismiss();
