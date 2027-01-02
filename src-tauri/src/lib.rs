@@ -1,4 +1,5 @@
 mod controller;
+pub mod download_probe;
 mod downloads;
 pub mod webview;
 mod window_size;
@@ -237,23 +238,40 @@ async fn download_diagnostics(
 
 fn read_desktop_logs(log_dir: &std::path::Path) -> String {
     const MAX_EXPORTED_DESKTOP_LOG_BYTES: usize = 1024 * 1024;
+    use std::io::{Read, Seek, SeekFrom};
+
     let Ok(entries) = std::fs::read_dir(log_dir) else {
         return "Desktop log directory is unavailable.".to_owned();
     };
     let mut paths: Vec<_> = entries
         .filter_map(Result::ok)
+        .filter(|entry| {
+            // `DirEntry::file_type()` does not follow symlinks, so a symlinked
+            // `.log` file cannot pull arbitrary host files into diagnostics.
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.path().extension().is_some_and(|value| value == "log")
+        })
         .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.extension().is_some_and(|value| value == "log"))
         .collect();
     paths.sort();
     let mut output = String::new();
     for path in paths {
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
-        let start = bytes.len().saturating_sub(MAX_EXPORTED_DESKTOP_LOG_BYTES);
+        let Ok(metadata) = file.metadata() else {
+            continue;
+        };
+        let limit = MAX_EXPORTED_DESKTOP_LOG_BYTES as u64;
+        if metadata.len() > limit && file.seek(SeekFrom::End(-(limit as i64))).is_err() {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if file.take(limit).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
         output.push_str(&format!("\n--- {} ---\n", path.display()));
-        output.push_str(&String::from_utf8_lossy(&bytes[start..]));
+        output.push_str(&String::from_utf8_lossy(&bytes));
     }
     if output.is_empty() {
         "No desktop log entries are available.".to_owned()
@@ -291,11 +309,15 @@ async fn choose_workspace(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<IntegrationStatus>, String> {
-    let selected = app
-        .dialog()
-        .file()
-        .set_title("Choose an agent workspace")
-        .blocking_pick_folder();
+    let dialog_app = app.clone();
+    let selected = run_blocking(move || {
+        Ok(dialog_app
+            .dialog()
+            .file()
+            .set_title("Choose an agent workspace")
+            .blocking_pick_folder())
+    })
+    .await?;
     let Some(selected) = selected else {
         return Ok(None);
     };
@@ -315,18 +337,23 @@ async fn connect_openai_subscription(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<IntegrationStatus>, String> {
-    let mut dialog = app
-        .dialog()
-        .file()
-        .set_title("Choose Codex auth.json")
-        .add_filter("Codex credentials", &["json"]);
-    if let Ok(home_dir) = app.path().home_dir() {
-        let codex_home = home_dir.join(".codex");
-        if codex_home.is_dir() {
-            dialog = dialog.set_directory(codex_home);
+    let dialog_app = app.clone();
+    let selected = run_blocking(move || {
+        let mut dialog = dialog_app
+            .dialog()
+            .file()
+            .set_title("Choose Codex auth.json")
+            .add_filter("Codex credentials", &["json"]);
+        if let Ok(home_dir) = dialog_app.path().home_dir() {
+            let codex_home = home_dir.join(".codex");
+            if codex_home.is_dir() {
+                dialog = dialog.set_directory(codex_home);
+            }
         }
-    }
-    let Some(selected) = dialog.blocking_pick_file() else {
+        Ok(dialog.blocking_pick_file())
+    })
+    .await?;
+    let Some(selected) = selected else {
         return Ok(None);
     };
     let auth_file = selected.into_path().map_err(|error| error.to_string())?;
@@ -432,12 +459,7 @@ async fn open_docker_help(app: AppHandle, target: String) -> Result<(), String> 
 #[tauri::command]
 async fn open_workspace_folder(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let controller = Arc::clone(&state.controller);
-    let workspace = run_blocking(move || controller.workspace_dir()).await?;
-    if !workspace.is_dir() {
-        return Err(guidance::guidance(
-            "The agent workspace folder is not available yet. Start Universal Agents so it can create the app workspace, or choose an existing folder.",
-        ));
-    }
+    let workspace = run_blocking(move || controller.openable_workspace_dir()).await?;
     app.opener()
         .open_path(workspace.display().to_string(), None::<&str>)
         .map_err(|error| error.to_string())
@@ -862,5 +884,36 @@ mod tests {
         assert!(report.contains("desktop.log"));
         assert!(report.contains("exact desktop failure"));
         assert!(!report.contains("do not export"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostics_skip_symlinked_log_files() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().expect("temporary log directory");
+        let outside = tempfile::tempdir().expect("outside directory");
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "private-host-secret").expect("write secret");
+        symlink(&secret, directory.path().join("linked.log")).expect("create log symlink");
+        std::fs::write(directory.path().join("desktop.log"), "ordinary log").expect("write log");
+
+        let report = read_desktop_logs(directory.path());
+
+        assert!(report.contains("ordinary log"));
+        assert!(!report.contains("private-host-secret"));
+    }
+
+    #[test]
+    fn diagnostics_read_only_the_bounded_tail_of_large_desktop_logs() {
+        let directory = tempfile::tempdir().expect("temporary log directory");
+        let mut content = vec![b'A'; 1024 * 1024 + 128];
+        content.extend_from_slice(b"TAIL_MARKER");
+        std::fs::write(directory.path().join("large.log"), &content).expect("write large log");
+
+        let report = read_desktop_logs(directory.path());
+
+        assert!(report.contains("TAIL_MARKER"));
+        assert!(report.len() < content.len());
     }
 }

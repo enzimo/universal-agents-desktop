@@ -19,7 +19,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
     path::PathBuf,
     process::Stdio,
@@ -980,37 +980,31 @@ impl SelectionStore {
             .parent()
             .ok_or("Runtime selection needs a parent directory.")?;
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let temporary = self.path.with_extension("json.tmp");
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        let payload = serde_json::to_vec_pretty(selection).map_err(|e| e.to_string())?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        // A crashed write leaves only the old selected lock authoritative.
-        if temporary.exists() {
-            fs::remove_file(&temporary).map_err(|e| e.to_string())?;
-        }
-        let result = (|| {
-            let mut file = options.open(&temporary).map_err(|e| e.to_string())?;
-            file.write_all(&serde_json::to_vec_pretty(selection).map_err(|e| e.to_string())?)
+            use std::os::unix::fs::PermissionsExt;
+            temporary
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
-            drop(file);
-            fs::rename(&temporary, &self.path).map_err(|e| e.to_string())?;
-            // Rename is the commit point: a directory sync failure must not
-            // leave the controller using the old selection after commit.
-            #[cfg(unix)]
-            if let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
-                log::warn!("Runtime selection committed but directory sync failed: {error}");
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
         }
-        result
+        temporary
+            .as_file_mut()
+            .write_all(&payload)
+            .and_then(|_| temporary.as_file().sync_all())
+            .map_err(|e| e.to_string())?;
+        temporary
+            .persist(&self.path)
+            .map_err(|e| e.error.to_string())?;
+        // Persist (rename) is the commit point: a directory sync failure must
+        // not leave the controller using the old selection after commit.
+        #[cfg(unix)]
+        if let Err(error) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            log::warn!("Runtime selection committed but directory sync failed: {error}");
+        }
+        Ok(())
     }
 }
 
@@ -1665,12 +1659,31 @@ mod tests {
         let restored = store.load_or_initialize(&current()).unwrap();
         assert_eq!(restored.lock, next());
         assert!(restored.update_pending);
-        // A failed replacement must retain the selected version on disk.
-        fs::create_dir(store.path.with_extension("json.tmp")).unwrap();
+        // A stale entry or dangling symlink at the legacy `.json.tmp` path must
+        // not block saving or be followed when using exclusive temp files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(
+                dir.path().join("does-not-exist"),
+                store.path.with_extension("json.tmp"),
+            )
+            .unwrap();
+        }
+        store
+            .save(&RuntimeSelection {
+                lock: next(),
+                update_pending: true,
+            })
+            .unwrap();
+        assert_eq!(store.load_or_initialize(&current()).unwrap().lock, next());
+        // A failed save (invalid selection) must retain the selected version on disk.
+        let mut invalid = current();
+        invalid.image = "ghcr.io/enzimo/universal-agents:latest".into();
         assert!(
             store
                 .save(&RuntimeSelection {
-                    lock: current(),
+                    lock: invalid,
                     update_pending: false
                 })
                 .is_err()

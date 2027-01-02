@@ -302,6 +302,16 @@ fn login_script(host: Host, executable: &str, result: &str) -> String {
     }
 }
 
+fn linux_terminal_args<'a>(terminal: &str, script: &'a str) -> [&'a str; 4] {
+    let separator = match terminal {
+        "gnome-terminal" => "--",
+        // xfce4-terminal's -e takes one command string; -x passes argv directly.
+        "xfce4-terminal" => "-x",
+        _ => "-e",
+    };
+    [separator, "sh", "-c", script]
+}
+
 fn launch_gh_login(runner: &impl RegistryRunner, result: &std::path::Path) -> Result<(), String> {
     runner.run("gh", &["--version"], None).map_err(|_| {
         "Install GitHub CLI, then choose Sign in with gh again, or use a classic PAT.".to_owned()
@@ -322,8 +332,8 @@ fn launch_gh_login(runner: &impl RegistryRunner, result: &std::path::Path) -> Re
             let terminal = ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "xterm"]
                 .into_iter().find(|name| platform::program_path(name).is_file())
                 .ok_or("No supported terminal found. Run gh auth login --hostname github.com --web --scopes read:packages in your terminal, then choose Use GitHub CLI.")?;
-            let separator = if terminal == "gnome-terminal" { "--" } else { "-e" };
-            runner.launch(terminal, &[separator, "sh", "-c", &script])
+            let args = linux_terminal_args(terminal, &script);
+            runner.launch(terminal, &args)
         }
     }.map_err(|_| "Could not open the login terminal. Run gh auth login --hostname github.com --web --scopes read:packages in your terminal, then choose Use GitHub CLI.".to_owned())
 }
@@ -685,5 +695,24 @@ mod tests {
             assert!(login_pat(&runner, username, token).is_err());
         }
         assert!(runner.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn linux_terminal_arguments_match_each_terminal_emulator() {
+        assert_eq!(
+            linux_terminal_args("gnome-terminal", "echo ok"),
+            ["--", "sh", "-c", "echo ok"]
+        );
+        assert_eq!(
+            linux_terminal_args("xfce4-terminal", "echo ok"),
+            ["-x", "sh", "-c", "echo ok"]
+        );
+        for terminal in ["x-terminal-emulator", "konsole", "xterm"] {
+            assert_eq!(
+                linux_terminal_args(terminal, "echo ok"),
+                ["-e", "sh", "-c", "echo ok"],
+                "{terminal}"
+            );
+        }
     }
 }

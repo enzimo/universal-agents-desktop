@@ -1,6 +1,6 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -235,22 +235,19 @@ impl DesktopSettingsStore {
         })?;
         fs::create_dir_all(parent).map_err(|error| SettingsError::Io(parent.to_owned(), error))?;
 
-        let temporary_path = self.path.with_extension("json.tmp");
         let serialized = serde_json::to_vec_pretty(&settings).map_err(SettingsError::Encode)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary_path)
-            .map_err(|error| SettingsError::Io(temporary_path.clone(), error))?;
-        set_owner_only_permissions(&file, &temporary_path)?;
-        file.write_all(&serialized)
-            .and_then(|_| file.write_all(b"\n"))
-            .and_then(|_| file.sync_all())
-            .map_err(|error| SettingsError::Io(temporary_path.clone(), error))?;
-        drop(file);
-        fs::rename(&temporary_path, &self.path)
-            .map_err(|error| SettingsError::Io(self.path.clone(), error))?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|error| SettingsError::Io(parent.to_owned(), error))?;
+        set_owner_only_permissions(temporary.as_file(), temporary.path())?;
+        temporary
+            .as_file_mut()
+            .write_all(&serialized)
+            .and_then(|_| temporary.as_file_mut().write_all(b"\n"))
+            .and_then(|_| temporary.as_file().sync_all())
+            .map_err(|error| SettingsError::Io(temporary.path().to_owned(), error))?;
+        temporary
+            .persist(&self.path)
+            .map_err(|error| SettingsError::Io(self.path.clone(), error.error))?;
         Ok(settings)
     }
 }
@@ -350,13 +347,34 @@ fn canonical_or_absolute(path: &Path) -> Result<PathBuf, SettingsError> {
     if let Ok(canonical) = path.canonicalize() {
         return Ok(canonical);
     }
-    if path.is_absolute() {
-        return Ok(path.to_owned());
+    if !path.is_absolute() {
+        return Err(SettingsError::Invalid(format!(
+            "Desktop data path must be absolute: {}",
+            path.display()
+        )));
     }
-    Err(SettingsError::Invalid(format!(
-        "Desktop data path must be absolute: {}",
-        path.display()
-    )))
+    // When `path` (such as a fresh `ua-data` directory) does not exist yet,
+    // canonicalize its deepest existing ancestor so symlinked parents (for
+    // example `/var` -> `/private/var` on macOS) cannot bypass overlap checks
+    // against canonicalized workspace or credential paths.
+    let components: Vec<_> = path.components().collect();
+    for prefix_len in (1..components.len()).rev() {
+        let prefix: PathBuf = components[..prefix_len].iter().collect();
+        if let Ok(mut canonical) = prefix.canonicalize() {
+            for component in &components[prefix_len..] {
+                match component {
+                    Component::Normal(part) => canonical.push(part),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        canonical.pop();
+                    }
+                    Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            return Ok(canonical);
+        }
+    }
+    Ok(path.to_owned())
 }
 
 fn validate_docker_source_path(path: &Path) -> Result<(), SettingsError> {
@@ -652,5 +670,48 @@ mod tests {
         );
         assert_eq!(repaired.pending_codex_auth_file, saved_auth_file);
         assert!(repaired.available_codex_auth_file(&data_dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_workspace_overlapping_nonexistent_data_dir_through_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = TempDir::new().expect("temporary directory");
+        let real_root = temp_dir.path().join("real-root");
+        let app_dir = real_root.join("app");
+        fs::create_dir_all(&app_dir).expect("app directory");
+        let symlink_root = temp_dir.path().join("symlink-root");
+        symlink(&real_root, &symlink_root).expect("symlink root");
+
+        // `ua-data` does not exist yet, and its parent is reached via symlink.
+        let nonexistent_data_dir = symlink_root.join("app/ua-data");
+        assert!(!nonexistent_data_dir.exists());
+
+        let error = DesktopSettings::default()
+            .with_external_workspace(Some(app_dir), &nonexistent_data_dir)
+            .expect_err("workspace containing future app data must be rejected");
+        assert!(error.to_string().contains("project folder"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_ignores_preexisting_symlink_at_legacy_tmp_path() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = TempDir::new().expect("temporary directory");
+        let data_dir = temp_dir.path().join("ua-data");
+        fs::create_dir_all(&data_dir).expect("data directory");
+        let victim = temp_dir.path().join("victim.txt");
+        fs::write(&victim, "untouched").expect("victim file");
+        let settings_path = temp_dir.path().join("desktop-settings.json");
+        symlink(&victim, settings_path.with_extension("json.tmp")).expect("tmp symlink");
+
+        let store = DesktopSettingsStore::new(settings_path, data_dir);
+        store
+            .save(DesktopSettings::default())
+            .expect("save must use an exclusive temp file");
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
     }
 }

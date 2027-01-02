@@ -336,6 +336,32 @@ impl DesktopController {
         Ok(effective_workspace(&state, &self.data_dir))
     }
 
+    /// Validate and return the effective workspace directory before revealing
+    /// it in the host file manager. A moved or symlink-redirected saved folder
+    /// is refused with app guidance instead of opening an unapproved path.
+    pub fn openable_workspace_dir(&self) -> Result<PathBuf, String> {
+        let state = self.lock_state()?;
+        let workspace = match state.settings.available_workspace(&self.data_dir) {
+            Ok(Some(external)) => external,
+            Ok(None) => state
+                .manager
+                .runtime_lock()
+                .default_workspace_dir(&self.data_dir),
+            Err(error) => {
+                return Err(guidance(format!(
+                    "The saved agent workspace is unavailable. Choose a replacement folder or use the app workspace. {}",
+                    recovery_error_text(error)
+                )));
+            }
+        };
+        if !workspace.is_dir() {
+            return Err(guidance(
+                "The agent workspace folder is not available yet. Start Universal Agents so it can create the app workspace, or choose an existing folder.",
+            ));
+        }
+        Ok(workspace)
+    }
+
     pub fn docs_url(&self) -> Result<String, String> {
         Ok(self.lock_state()?.manager.runtime_lock().docs_url())
     }
@@ -917,8 +943,26 @@ mod tests {
 
         assert_eq!(controller.workspace_dir().unwrap(), workspace);
         assert!(controller.integration_status().unwrap().workspace_openable);
-        fs::remove_dir(workspace).unwrap();
+        assert_eq!(controller.openable_workspace_dir().unwrap(), workspace);
+        fs::remove_dir(&workspace).unwrap();
         assert!(!controller.integration_status().unwrap().workspace_openable);
+        assert!(controller.openable_workspace_dir().is_err());
+
+        // Replacing the saved folder with a symlink to another location must be
+        // refused with app-written guidance rather than opening the target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let redirected = temp.path().join("other-location");
+            fs::create_dir_all(&redirected).unwrap();
+            symlink(&redirected, &workspace).unwrap();
+            let error = controller.openable_workspace_dir().unwrap_err();
+            assert!(ua_desktop_core::guidance::is_guidance(&error), "{error}");
+            assert!(
+                error.contains("saved agent workspace is unavailable"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

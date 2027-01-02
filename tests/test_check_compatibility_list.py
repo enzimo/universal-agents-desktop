@@ -289,6 +289,18 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(report.exit_code, check.EXIT_REJECTED)
         self.assertIn("cannot look up UA tag v0.9.0", report.render())
 
+    def test_prefix_matched_tag_response_does_not_count_as_exact_tag(self):
+        real = self.gh.__call__
+
+        def prefix_only(args):
+            if args[1:2] == [f"repos/{REPO}/git/ref/tags/v0.9.0"]:
+                return check.GhResult(0, "refs/tags/v0.9.0-rc.1\n", "")
+            return real(args)
+
+        report = check.check_change(self.base, self.head, CONTRACT, prefix_only)
+        self.assertEqual(report.exit_code, check.EXIT_REJECTED)
+        self.assertIn("UA tag v0.9.0 does not exist", report.render())
+
 class CommandLineTests(unittest.TestCase):
     def setUp(self):
         self.probe = self.enterContext(patch.object(check, "verify_image"))
@@ -356,6 +368,14 @@ class CommandLineTests(unittest.TestCase):
                 code = check.main(["--base-ref", "origin/nope", "--head", str(head)], gh=FakeGh())
         self.assertEqual(code, check.EXIT_REJECTED)
         self.assertIn("git ref origin/nope does not exist", out.getvalue())
+
+    def test_option_like_base_ref_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            head = self.git_repo(directory, text(entry("0.8.5", "a")))
+            with patch("sys.stdout", new_callable=io.StringIO) as out:
+                code = check.main(["--base-ref=-n", "--head", str(head)], gh=FakeGh())
+        self.assertEqual(code, check.EXIT_REJECTED)
+        self.assertIn("invalid git ref", out.getvalue())
 
     def test_report_never_contains_token(self):
         gh = FakeGh()

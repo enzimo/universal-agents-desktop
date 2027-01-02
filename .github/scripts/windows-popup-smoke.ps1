@@ -8,7 +8,9 @@ $taskName = ('UA-CI-' + $env:UA_CI_ID + '-Popup-') + [guid]::NewGuid().ToString(
 $root = (Get-Location).Path
 $exe = Join-Path $root 'target\debug\examples\popup_smoke.exe'
 $log = Join-Path $env:TEMP ($taskName + '.log')
-$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c ""' + $exe + '" > "' + $log + '" 2>&1"') -WorkingDirectory $root
+$probeTemp = Join-Path $env:TEMP ($taskName + '-tmp')
+New-Item -ItemType Directory -Force $probeTemp | Out-Null
+$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c "set "UA_POPUP_SMOKE_TEMP_DIR=' + $probeTemp + '" && "' + $exe + '" > "' + $log + '" 2>&1"') -WorkingDirectory $root
 $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal | Out-Null
 try {
@@ -33,4 +35,5 @@ try {
     Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     Remove-Item $log -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $probeTemp -Recurse -Force -ErrorAction SilentlyContinue
 }
