@@ -111,6 +111,31 @@ const phaseLabels = {
   stopped: "Stopped",
 };
 
+function hasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+// Keep dynamic CSS class suffixes constrained to safe token characters.
+function safeClassToken(value, fallback) {
+  return typeof value === "string" && /^[a-z0-9_-]+$/i.test(value) ? value : fallback;
+}
+
+// Allow only HTTP(S) destinations on anchor hrefs (e.g. Read The Docs).
+function safeHttpUrl(value) {
+  if (typeof value !== "string") return "#";
+  const trimmed = value.trim();
+  if (!/^https?:\/\/[^\s]+$/i.test(trimmed) || /[\x00-\x1f\x7f]/.test(trimmed)) return "#";
+  if (typeof URL === "function") {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : "#";
+    } catch {
+      return "#";
+    }
+  }
+  return trimmed;
+}
+
 // Phases in which UA's web server answers, so the Web UI can open in the app
 // or a browser. The native open commands check the same phases.
 const WEB_UI_PHASES = ["ready", "onboarding"];
@@ -137,7 +162,19 @@ let latestIntegration = null;
 let operationInFlight = false;
 let startupFinished = false;
 let startupPollInFlight = false;
+let statusRefreshInFlight = false;
+let integrationRefreshInFlight = false;
+let dockerProbeInFlight = false;
 let logsRefreshInFlight = false;
+let logsRefreshQueued = false;
+let autostartInFlight = false;
+let diagnosticsInFlight = false;
+let unlistedToggleInFlight = false;
+let statusEpoch = 0;
+let integrationEpoch = 0;
+let updateEpoch = 0;
+let autostartEpoch = 0;
+const pendingActions = new Set();
 let automaticImportAttempted = false;
 // Tooltips written in index.html. Some buttons swap them for the reason they
 // are unavailable, then restore these.
@@ -145,7 +182,12 @@ const defaultTitles = {
   start: elements.startRuntime.title,
   install: elements.startRuntime.dataset?.installTitle,
   restart: elements.restartRuntime.title,
+  stop: elements.stopRuntime.title,
+  stopAndQuit: elements.stopRuntimeAndQuit.title,
+  openApp: elements.openApp.title,
+  openBrowser: elements.openBrowser.title,
   finish: elements.finishSubscription.title,
+  installUpdate: elements.installUpdate.title,
 };
 // The subscription state last rendered, to open its section once when it needs action.
 let lastSubscriptionState = null;
@@ -265,16 +307,39 @@ const GENERIC_ERROR =
 function showError(error) {
   const text = String(error);
   const notice = updatesOpen() ? elements.drawerNotice : elements.notice;
+  notice.className = "notice";
+  notice.setAttribute("role", "alert");
   notice.textContent = text.startsWith(GUIDANCE_MARKER)
     ? text.slice(GUIDANCE_MARKER.length)
     : GENERIC_ERROR;
   notice.hidden = false;
 }
 
+function showSuccess(message) {
+  const notice = updatesOpen() ? elements.drawerNotice : elements.notice;
+  notice.className = "notice notice-success";
+  notice.setAttribute("role", "status");
+  notice.textContent = message;
+  notice.hidden = false;
+}
+
 function clearError() {
   for (const notice of [elements.notice, elements.drawerNotice]) {
     notice.hidden = true;
+    notice.className = "notice";
+    notice.setAttribute("role", "alert");
     notice.textContent = "";
+  }
+}
+
+// Guard fire-and-forget button actions against rapid double-clicks.
+async function runSingleFlight(key, task) {
+  if (pendingActions.has(key)) return;
+  pendingActions.add(key);
+  try {
+    return await task();
+  } finally {
+    pendingActions.delete(key);
   }
 }
 
@@ -372,6 +437,7 @@ function renderDockerGate() {
   // a Proceed click leaves the launcher usable for recovery actions.
   const showGate = blocked && !dockerGateDismissed && !introOpen() && !alwaysOnNoticeVisible();
   const wasHidden = elements.dockerGate.hidden;
+  const wasVisible = dockerGateVisible;
   elements.dockerGate.hidden = !showGate;
   dockerGateVisible = showGate;
   // The Docker dialog takes over from the Updates drawer.
@@ -381,6 +447,10 @@ function renderDockerGate() {
     // Move focus into the dialog so keyboard users start on the prerequisite
     // choices instead of the disabled launcher behind it.
     elements.dockerInstall.focus?.();
+  } else if (wasVisible && !showGate && !alwaysOnNoticeVisible() && !updatesOpen() && !introOpen()) {
+    // Return focus to the launcher when Proceed or background Docker recovery
+    // closes the prerequisite dialog.
+    elements.launcherTitle.focus?.();
   }
   if (showGate && latestDockerPrerequisite) {
     elements.dockerGateDetail.textContent = latestDockerPrerequisite.installed
@@ -484,12 +554,12 @@ function updateActionAvailability() {
     elements.cancelSubscription,
     elements.chooseWorkspace,
     elements.connectSubscription,
-    elements.downloadDiagnostics,
     elements.refreshExternalSkills,
     elements.useInternalWorkspace,
   ]) {
     button.disabled = operationInFlight;
   }
+  elements.downloadDiagnostics.disabled = operationInFlight || diagnosticsInFlight;
   elements.openWorkspaceFolder.disabled = operationInFlight || latestIntegration?.workspace_openable !== true;
   elements.openWorkspaceFolder.title = latestIntegration === null
     ? "Checking whether the workspace folder exists."
@@ -499,7 +569,7 @@ function updateActionAvailability() {
         ? "The saved workspace folder is unavailable. Restore it or choose an existing folder."
         : "Start Universal Agents to create the app workspace, or choose an existing folder.";
   // A check in progress would return an offer for the old choice.
-  elements.offerUnlistedRuntimes.disabled = updateBusy || downloadingUpdate;
+  elements.offerUnlistedRuntimes.disabled = updateBusy || downloadingUpdate || unlistedToggleInFlight;
   // Quitting the host is always available; quitting by stopping first needs a
   // running runtime so the action cannot silently do nothing.
   elements.quitDesktopApp.disabled = false;
@@ -525,8 +595,33 @@ function updateActionAvailability() {
         ? "Repair the saved workspace before starting the runtime."
         : "";
   elements.startRuntime.title = workspaceTitle ||
-    (latestStatus?.phase === "not_created" ? defaultTitles.install : defaultTitles.start);
-  elements.restartRuntime.title = workspaceTitle || defaultTitles.restart;
+    (dockerBlocked
+      ? "Start Docker first."
+      : latestStatus?.phase === "not_created" ? defaultTitles.install : defaultTitles.start);
+  elements.restartRuntime.title = workspaceTitle || (dockerBlocked ? "Start Docker first." : defaultTitles.restart);
+  elements.stopRuntime.title = dockerBlocked
+    ? "Start Docker first."
+    : !running
+      ? "Universal Agents is not running."
+      : defaultTitles.stop;
+  elements.stopRuntimeAndQuit.title = dockerBlocked
+    ? "Start Docker first."
+    : !running
+      ? "Universal Agents is not running. Use Close to quit the launcher."
+      : defaultTitles.stopAndQuit;
+  elements.openApp.title = webUiAvailable()
+    ? defaultTitles.openApp
+    : "Start Universal Agents first. Open in app is available once setup or chat is ready.";
+  elements.openBrowser.title = webUiAvailable()
+    ? defaultTitles.openBrowser
+    : "Start Universal Agents first. Open in browser is available once setup or chat is ready.";
+  elements.installUpdate.title = dockerBlocked
+    ? "Start Docker first."
+    : workspaceBlocked
+      ? "Repair the saved workspace before switching versions."
+      : !elements.updateAck.checked
+        ? "Review the release notes and turn on the acknowledgment switch first."
+        : defaultTitles.installUpdate;
 }
 
 function renderStatus(status) {
@@ -540,14 +635,14 @@ function renderStatus(status) {
   if (status.phase === "docker_unavailable" && latestDockerPrerequisite === null) {
     refreshDockerPrerequisite({ quiet: true });
   }
-  document.querySelector("#read-docs").href = status.docs_url ?? "#";
-  elements.statusLabel.textContent = phaseLabels[status.phase] ?? status.phase;
+  document.querySelector("#read-docs").href = safeHttpUrl(status.docs_url);
+  elements.statusLabel.textContent = hasOwn(phaseLabels, status.phase) ? phaseLabels[status.phase] : status.phase;
   elements.statusDetail.textContent = status.detail;
   elements.runtimeVersion.textContent = status.ua_version;
   document.querySelector("#header-runtime-version").textContent = status.ua_version;
   elements.webUrl.textContent = status.web_url;
   elements.dataDir.textContent = status.data_dir;
-  elements.statusPill.className = `status-text status-${status.phase}`;
+  elements.statusPill.className = `status-text status-${safeClassToken(status.phase, "neutral")}`;
   elements.openApp.disabled = !webUiAvailable();
   elements.openBrowser.disabled = !webUiAvailable();
   elements.startRuntime.textContent = status.phase === "not_created" ? "Install & start" : "Start";
@@ -577,8 +672,10 @@ function renderIntegration(status) {
     : "Choose replacement";
   elements.useInternalWorkspace.hidden = !status.workspace_is_external;
 
-  elements.subscriptionBadge.textContent = subscriptionLabels[subscriptionState] ?? subscriptionState;
-  elements.subscriptionBadge.className = `mini-badge badge-${subscriptionState}`;
+  elements.subscriptionBadge.textContent = hasOwn(subscriptionLabels, subscriptionState)
+    ? subscriptionLabels[subscriptionState]
+    : subscriptionState;
+  elements.subscriptionBadge.className = `mini-badge badge-${safeClassToken(subscriptionState, "disconnected")}`;
   elements.subscriptionDetail.textContent = status.openai_subscription_detail;
   elements.authSourceRow.hidden = !status.pending_codex_auth_file;
   elements.authSource.textContent = status.pending_codex_auth_file ?? "—";
@@ -609,11 +706,18 @@ function renderIntegration(status) {
 }
 
 async function refreshIntegration({ quiet = false } = {}) {
+  if (integrationRefreshInFlight) return;
+  const epoch = integrationEpoch;
+  integrationRefreshInFlight = true;
   if (!quiet) clearError();
   try {
-    renderIntegration(await invoke("integration_status"));
+    const status = await invoke("integration_status");
+    if (epoch !== integrationEpoch) return;
+    renderIntegration(status);
   } catch (error) {
     if (!quiet) showError(error);
+  } finally {
+    integrationRefreshInFlight = false;
   }
 }
 
@@ -627,6 +731,8 @@ async function attemptPendingImport() {
     return;
   }
   automaticImportAttempted = true;
+  statusEpoch += 1;
+  integrationEpoch += 1;
   setBusy(true);
   try {
     renderIntegration(await invoke("finish_openai_subscription"));
@@ -641,11 +747,24 @@ async function attemptPendingImport() {
 async function refreshStatus({ quiet = false } = {}) {
   // A background download holds the Docker serialization lock, so polling
   // status or logs would only queue blocked calls behind it.
-  if (operationInFlight || downloadingUpdate) return;
+  if (statusRefreshInFlight || operationInFlight || downloadingUpdate) return;
+  const epoch = statusEpoch;
+  statusRefreshInFlight = true;
   if (!quiet) clearError();
+  let status;
   try {
-    renderStatus(await invoke("runtime_status"));
+    status = await invoke("runtime_status");
+  } catch (error) {
+    if (!quiet) showError(error);
+    return;
+  } finally {
+    statusRefreshInFlight = false;
+  }
+  if (epoch !== statusEpoch || operationInFlight || downloadingUpdate) return;
+  renderStatus(status);
+  try {
     await refreshIntegration({ quiet: true });
+    if (epoch !== statusEpoch || operationInFlight || downloadingUpdate) return;
     await attemptPendingImport();
     if (latestUpdate?.update_pending && webUiAvailable()) checkUpdates();
   } catch (error) {
@@ -654,6 +773,8 @@ async function refreshStatus({ quiet = false } = {}) {
 }
 
 async function runLifecycle(command) {
+  if (operationInFlight || dockerAvailable === false) return;
+  statusEpoch += 1;
   clearError();
   setBusy(true);
   try {
@@ -668,6 +789,9 @@ async function runLifecycle(command) {
 }
 
 async function runIntegration(command) {
+  if (operationInFlight) return;
+  statusEpoch += 1;
+  integrationEpoch += 1;
   clearError();
   setBusy(true);
   try {
@@ -687,15 +811,24 @@ async function runIntegration(command) {
 }
 
 async function authenticateRegistry(method) {
-  if (operationInFlight) return;
+  if (operationInFlight || dockerAvailable === false) return;
   clearError();
-  const token = method === "pat" ? elements.registryToken.value : "";
+  const username = method === "pat" ? elements.registryUser.value.trim() : "";
+  const token = method === "pat" ? elements.registryToken.value.trim() : "";
   elements.registryToken.value = "";
+  if (method === "pat" && (!username || !token)) {
+    elements.registryDetail.textContent = !username
+      ? "Enter your GitHub username before signing in with a personal access token."
+      : "Enter a classic personal access token with read:packages before signing in.";
+    (!username ? elements.registryUser : elements.registryToken).focus?.();
+    return;
+  }
+  statusEpoch += 1;
   setBusy(true);
   elements.registryDetail.textContent = "Checking image access, then starting UA. The first pull can take several minutes.";
   try {
     renderStatus(await invokeWithProgress("registry_access", {
-      method, username: method === "pat" ? elements.registryUser.value.trim() : "", token,
+      method, username, token,
     }, method === "existing" ? "Verifying image access…" : "Signing Docker into GHCR…"));
     elements.registryDetail.textContent = "Image access verified. Runtime start completed.";
     await refreshIntegration({ quiet: true });
@@ -714,7 +847,8 @@ elements.registryForm.addEventListener("submit", (event) => {
   return authenticateRegistry("pat");
 });
 elements.registryLogin.addEventListener("click", async () => {
-  if (operationInFlight) return;
+  if (operationInFlight || dockerAvailable === false) return;
+  statusEpoch += 1;
   clearError();
   setBusy(true);
   try {
@@ -732,18 +866,26 @@ elements.registryLogin.addEventListener("click", async () => {
 // Automatic refreshes run only while the logs section is open and not paused;
 // `force` fetches once anyway, for a request the person just made.
 async function refreshLogs({ quiet = false, force = false } = {}) {
-  if (logsRefreshInFlight || downloadingUpdate) return;
+  if (downloadingUpdate) return;
   if (!force && (logsPaused || elements.logsSection.open !== true)) return;
+  if (logsRefreshInFlight) {
+    if (force) logsRefreshQueued = true;
+    return;
+  }
   logsRefreshInFlight = true;
   if (!quiet) clearError();
   try {
-    const logs = await invoke("recent_logs", { tail: logLineCount() });
-    elements.logs.textContent = logs || "The runtime has not emitted any logs yet.";
-    elements.logs.scrollTop = elements.logs.scrollHeight;
+    do {
+      logsRefreshQueued = false;
+      const logs = await invoke("recent_logs", { tail: logLineCount() });
+      elements.logs.textContent = logs || "The runtime has not emitted any logs yet.";
+      elements.logs.scrollTop = elements.logs.scrollHeight;
+    } while (logsRefreshQueued && !downloadingUpdate);
   } catch (error) {
     if (!quiet) showError(error);
   } finally {
     logsRefreshInFlight = false;
+    logsRefreshQueued = false;
   }
 }
 
@@ -775,30 +917,35 @@ function renderLogRefresh() {
 }
 
 async function loadAutostart() {
+  const epoch = autostartEpoch;
   try {
-    elements.autostart.checked = await invoke("autostart_status");
+    const enabled = await invoke("autostart_status");
+    if (epoch !== autostartEpoch) return;
+    elements.autostart.checked = enabled;
   } catch (error) {
-    showError(error);
+    if (epoch === autostartEpoch) showError(error);
   }
 }
 
-elements.openApp.addEventListener("click", async () => {
+elements.openApp.addEventListener("click", () => runSingleFlight("open_webchat_window", async () => {
+  if (elements.openApp.disabled) return;
   clearError();
   try {
     await invoke("open_webchat_window");
   } catch (error) {
     showError(error);
   }
-});
+}));
 
-elements.openBrowser.addEventListener("click", async () => {
+elements.openBrowser.addEventListener("click", () => runSingleFlight("open_webchat_browser", async () => {
+  if (elements.openBrowser.disabled) return;
   clearError();
   try {
     await invoke("open_webchat_browser");
   } catch (error) {
     showError(error);
   }
-});
+}));
 
 elements.chooseWorkspace.addEventListener("click", () => runIntegration("choose_workspace"));
 elements.openWorkspaceFolder.addEventListener("click", async () => {
@@ -841,14 +988,14 @@ elements.logLines.addEventListener("change", () => {
   // A new count is a request to see it, even while refresh is paused.
   refreshLogs({ force: true });
 });
-elements.quitDesktopApp.addEventListener("click", async () => {
+elements.quitDesktopApp.addEventListener("click", () => runSingleFlight("quit_desktop_app", async () => {
   clearError();
   try {
     await invoke("quit_desktop_app");
   } catch (error) {
     showError(error);
   }
-});
+}));
 // The button spins and says so while UA stops, until the app exits.
 function showStopping(stopping) {
   elements.stopRuntimeAndQuit.className = `button button-danger header-control${stopping ? " is-working" : ""}`;
@@ -857,7 +1004,8 @@ function showStopping(stopping) {
 }
 
 elements.stopRuntimeAndQuit.addEventListener("click", async () => {
-  if (elements.stopRuntimeAndQuit.disabled) return;
+  if (elements.stopRuntimeAndQuit.disabled || operationInFlight || dockerAvailable === false) return;
+  statusEpoch += 1;
   clearError();
   showStopping(true);
   setBusy(true);
@@ -879,6 +1027,7 @@ elements.cancelSubscription.addEventListener("click", () =>
   runIntegration("cancel_openai_subscription_import"),
 );
 elements.finishSubscription.addEventListener("click", () => {
+  if (operationInFlight) return;
   automaticImportAttempted = false;
   return runIntegration("finish_openai_subscription");
 });
@@ -888,26 +1037,38 @@ elements.useInternalWorkspace.addEventListener("click", () =>
 elements.startRuntime.addEventListener("click", () => runLifecycle("start_runtime"));
 elements.restartRuntime.addEventListener("click", () => runLifecycle("restart_runtime"));
 elements.stopRuntime.addEventListener("click", () => runLifecycle("stop_runtime"));
-elements.openUaRepository.addEventListener("click", () => {
+elements.openUaRepository.addEventListener("click", () => runSingleFlight("open_ua_repository", async () => {
   clearError();
-  invoke("open_ua_repository").catch(showError);
-});
+  try {
+    await invoke("open_ua_repository");
+  } catch (error) {
+    showError(error);
+  }
+}));
 loadLogLines();
 renderLogRefresh();
 elements.downloadDiagnostics.addEventListener("click", async () => {
+  if (diagnosticsInFlight || operationInFlight) return;
   clearError();
-  elements.downloadDiagnostics.disabled = true;
+  diagnosticsInFlight = true;
+  updateActionAvailability();
   try {
     const path = await invoke("download_diagnostics");
-    if (path) elements.notice.textContent = `Diagnostics saved to ${path}`;
-    elements.notice.hidden = !path;
+    if (path) showSuccess(`Diagnostics saved to ${path}`);
   } catch (error) {
     showError(error);
   } finally {
-    elements.downloadDiagnostics.disabled = false;
+    diagnosticsInFlight = false;
+    updateActionAvailability();
   }
 });
 elements.refreshExternalSkills.addEventListener("change", async () => {
+  if (operationInFlight) {
+    elements.refreshExternalSkills.checked = latestIntegration?.refresh_external_skills_on_start === true;
+    return;
+  }
+  statusEpoch += 1;
+  integrationEpoch += 1;
   clearError();
   setBusy(true);
   try {
@@ -923,8 +1084,15 @@ elements.refreshExternalSkills.addEventListener("change", async () => {
   }
 });
 elements.offerUnlistedRuntimes.addEventListener("change", async () => {
+  if (operationInFlight || checkingUpdates || downloadingUpdate || choosingVersion || unlistedToggleInFlight) {
+    elements.offerUnlistedRuntimes.checked = latestIntegration?.offer_unlisted_runtimes === true;
+    return;
+  }
+  integrationEpoch += 1;
+  updateEpoch += 1;
   clearError();
-  elements.offerUnlistedRuntimes.disabled = true;
+  unlistedToggleInFlight = true;
+  updateActionAvailability();
   try {
     renderIntegration(await invoke("set_unlisted_runtime_offers", {
       enabled: elements.offerUnlistedRuntimes.checked,
@@ -935,30 +1103,110 @@ elements.offerUnlistedRuntimes.addEventListener("change", async () => {
     showError(error);
     await refreshIntegration({ quiet: true });
   } finally {
+    unlistedToggleInFlight = false;
     updateActionAvailability();
   }
 });
 elements.autostart.addEventListener("change", async () => {
+  if (autostartInFlight) return;
+  const epoch = ++autostartEpoch;
   clearError();
+  autostartInFlight = true;
   elements.autostart.disabled = true;
   try {
-    elements.autostart.checked = await invoke("set_autostart", {
+    const enabled = await invoke("set_autostart", {
       enabled: elements.autostart.checked,
     });
+    if (epoch === autostartEpoch) elements.autostart.checked = enabled;
   } catch (error) {
     showError(error);
     await loadAutostart();
   } finally {
+    autostartInFlight = false;
     elements.autostart.disabled = false;
   }
 });
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "summary",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+function activeModalContainer() {
+  if (alwaysOnNoticeVisible()) return elements.alwaysOnNotice;
+  if (dockerGateVisible) return elements.dockerGate;
+  if (updatesOpen()) return elements.updatesDrawer;
+  return null;
+}
+
+function isVisibleFocusable(node, root) {
+  if (node.disabled || node.hidden) return false;
+  for (let current = node; current && current !== root; current = current.parentElement) {
+    if (current.hidden) return false;
+    const parent = current.parentElement;
+    if (parent && parent.tagName === "DETAILS" && !parent.open && current.tagName !== "SUMMARY") {
+      return false;
+    }
+  }
+  if (typeof window.getComputedStyle === "function") {
+    const style = window.getComputedStyle(node);
+    if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+  }
+  return true;
+}
+
+function focusableIn(container) {
+  if (!container || typeof container.querySelectorAll !== "function") return [];
+  return [...container.querySelectorAll(FOCUSABLE_SELECTOR)].filter((node) => isVisibleFocusable(node, container));
+}
+
+function trapModalFocus(event) {
+  if (event.key !== "Tab" || introOpen()) return;
+  const modal = activeModalContainer();
+  if (!modal) return;
+  const focusable = focusableIn(modal);
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  const active = document.activeElement;
+  const inside = typeof modal.contains === "function" ? modal.contains(active) : focusable.includes(active);
+  if (!inside || !focusable.includes(active)) {
+    if (event.shiftKey) {
+      event.preventDefault?.();
+      last.focus?.();
+    } else if (!inside) {
+      event.preventDefault?.();
+      first.focus?.();
+    }
+    return;
+  }
+  if (event.shiftKey && active === first) {
+    event.preventDefault?.();
+    last.focus?.();
+  } else if (!event.shiftKey && active === last) {
+    event.preventDefault?.();
+    first.focus?.();
+  }
+}
+
 document.addEventListener("keydown", (event) => {
+  if (event.key === "Tab") {
+    trapModalFocus(event);
+    return;
+  }
   // The intro marks the Escape that dismisses it, which must not also close
   // the notice that appears in its place.
   if (event.key !== "Escape" || event.defaultPrevented) return;
   if (alwaysOnNoticeVisible()) {
     dismissAlwaysOnNotice();
+  } else if (dockerGateVisible) {
+    // Blocking prerequisite dialog: do not let Escape act on the inert shell behind it.
+    return;
   } else if (updatesOpen()) {
     closeUpdates();
   } else if (document.body.classList.contains("logs-expanded")) {
@@ -990,19 +1238,27 @@ setInterval(() => {
   if (!document.hidden && dockerAvailable === false) refreshDockerPrerequisite({ quiet: true });
 }, 30_000);
 
-document.querySelector("#read-docs").addEventListener("click", async (event) => {
+document.querySelector("#read-docs").addEventListener("click", (event) => {
   event.preventDefault();
-  clearError();
-  try { await invoke("open_docs_browser"); } catch (error) { showError(error); }
+  return runSingleFlight("open_docs_browser", async () => {
+    clearError();
+    try { await invoke("open_docs_browser"); } catch (error) { showError(error); }
+  });
 });
 
 async function refreshDockerPrerequisite({ quiet = false } = {}) {
+  if (dockerProbeInFlight) return;
+  const epoch = statusEpoch;
+  dockerProbeInFlight = true;
   try {
     const prerequisite = await invoke("docker_prerequisite");
+    if (epoch !== statusEpoch) return;
     latestDockerPrerequisite = prerequisite;
     applyDockerState(prerequisite.available === true);
   } catch (error) {
     if (!quiet) showError(error);
+  } finally {
+    dockerProbeInFlight = false;
   }
 }
 
@@ -1069,8 +1325,11 @@ const STEP_PREFIX = { done: "Done: ", now: "Next: ", todo: "" };
 function renderSteps(list, steps) {
   list.hidden = steps.length === 0;
   list.replaceChildren(...steps.map(({ state, title, detail }) => {
-    const item = element("li", `step is-${state}`);
-    if (STEP_PREFIX[state]) item.append(element("span", "visually-hidden", STEP_PREFIX[state]));
+    const safeState = safeClassToken(state, "todo");
+    const item = element("li", `step is-${safeState}`);
+    if (hasOwn(STEP_PREFIX, safeState) && STEP_PREFIX[safeState]) {
+      item.append(element("span", "visually-hidden", STEP_PREFIX[safeState]));
+    }
     item.append(element("b", "", title), element("small", "", detail));
     return item;
   }));
@@ -1238,7 +1497,7 @@ function renderCatalog() {
 function catalogRow(entry, review) {
   const selected = entry.relation === "newer" && Boolean(review.review_id) &&
     entry.version === review.latest_version;
-  const row = element("li", `catalog-row is-${entry.relation}${selected ? " is-selected" : ""}`);
+  const row = element("li", `catalog-row is-${safeClassToken(entry.relation, "older")}${selected ? " is-selected" : ""}`);
   const facts = [
     releaseDate(entry.published_at),
     entry.listed ? "Works with this launcher" : "Unchecked",
@@ -1267,6 +1526,7 @@ function catalogButton(label, action, description, onClick) {
   const button = element("button", "button button-quiet button-compact", label);
   button.type = "button";
   button.dataset.action = action;
+  button.title = description;
   button.setAttribute("aria-label", description);
   button.addEventListener("click", onClick);
   catalogButtons.push(button);
@@ -1378,20 +1638,24 @@ async function checkUpdates() {
   // A background download holds the Docker lock; a concurrent release check
   // would only queue behind it.
   if (operationInFlight || checkingUpdates || downloadingUpdate || choosingVersion) return;
+  const epoch = ++updateEpoch;
   checkingUpdates = true;
   latestUpdate = null;
   resetReview();
   renderUpdateCenter();
   try {
     const review = await invoke("check_runtime_updates");
+    if (epoch !== updateEpoch) return;
     lastCheckedAt = Date.now();
     checkingUpdates = false;
     renderUpdate(review);
   } catch (error) {
-    lastCheckFailed = true;
+    if (epoch === updateEpoch) lastCheckFailed = true;
   } finally {
-    checkingUpdates = false;
-    renderUpdateCenter();
+    if (epoch === updateEpoch) {
+      checkingUpdates = false;
+      renderUpdateCenter();
+    }
   }
 }
 
@@ -1399,34 +1663,49 @@ async function checkUpdates() {
 // then use its review.
 async function chooseVersion(version) {
   if (choosingVersion || downloadingUpdate || operationInFlight || checkingUpdates) return;
+  const epoch = ++updateEpoch;
   clearError();
   choosingVersion = true;
   updateActionAvailability();
   try {
-    renderUpdate(await invoke("review_runtime_version", { version }));
-    // The pressed row was redrawn; continue at the lane's next action.
-    (elements.downloadUpdate.hidden ? elements.updateAck : elements.downloadUpdate).focus?.();
-  } catch (error) {
-    showError(error);
-  } finally {
+    const review = await invoke("review_runtime_version", { version });
+    if (epoch !== updateEpoch) return;
+    // Clear the busy flag before rendering so the next control is enabled when
+    // we move focus to it (browsers ignore .focus() on disabled controls).
     choosingVersion = false;
-    renderUpdateCenter();
+    renderUpdate(review);
+    const nextFocus = !elements.downloadUpdate.hidden && !elements.downloadUpdate.disabled
+      ? elements.downloadUpdate
+      : !elements.updateAck.disabled
+        ? elements.updateAck
+        : elements.updatesTitle;
+    nextFocus.focus?.();
+  } catch (error) {
+    if (epoch === updateEpoch) showError(error);
+  } finally {
+    if (epoch === updateEpoch) {
+      choosingVersion = false;
+      renderUpdateCenter();
+    }
   }
 }
 
 async function openReleasePage(product, version) {
-  clearError();
-  try {
-    await invoke("open_release_page", { product, version });
-  } catch (error) {
-    showError(error);
-  }
+  return runSingleFlight(`open_release_page:${product}:${version}`, async () => {
+    clearError();
+    try {
+      await invoke("open_release_page", { product, version });
+    } catch (error) {
+      showError(error);
+    }
+  });
 }
 
 async function installUpdate() {
-  if (elements.installUpdate.disabled || !latestUpdate?.review_id) return;
+  if (operationInFlight || elements.installUpdate.disabled || !latestUpdate?.review_id) return;
   const reviewId = latestUpdate.review_id;
   const acknowledged = elements.updateAck.checked;
+  statusEpoch += 1;
   // The restart shows in the header progress row and the status, so the
   // drawer steps aside.
   closeUpdates();
@@ -1447,38 +1726,47 @@ async function installUpdate() {
 // explicitly acknowledged action.
 async function downloadUpdate() {
   if (downloadingUpdate || operationInFlight || !latestUpdate?.review_id || latestUpdate.image_downloaded) return;
+  const epoch = ++updateEpoch;
   const reviewId = latestUpdate.review_id;
   clearError();
   downloadingUpdate = true;
   downloadPercent = null;
   renderUpdateCenter();
   try {
-    renderUpdate(await invokeWithProgress(
+    const review = await invokeWithProgress(
       "download_runtime_update",
       { reviewId },
       "Downloading the reviewed runtime image…",
       (update) => {
+        if (epoch !== updateEpoch) return;
         if (Number.isFinite(update.current_bytes) && Number.isFinite(update.total_bytes) && update.total_bytes > 0) {
           downloadPercent = Math.min(100, Math.floor((update.current_bytes / update.total_bytes) * 100));
           renderRuntimeLane();
           renderUpdateBadge();
         }
       },
-    ));
+    );
+    if (epoch !== updateEpoch) return;
+    renderUpdate(review);
   } catch (error) {
-    showError(error);
+    if (epoch === updateEpoch) showError(error);
   } finally {
-    downloadingUpdate = false;
-    downloadPercent = null;
-    renderUpdateCenter();
+    if (epoch === updateEpoch) {
+      downloadingUpdate = false;
+      downloadPercent = null;
+      renderUpdateCenter();
+    }
   }
 }
 
-elements.dockerInstall.addEventListener("click", () => invoke("open_docker_help", { target: "install" }).catch(showError));
-elements.dockerGuide.addEventListener("click", () => invoke("open_docker_help", { target: "guide" }).catch(showError));
+elements.dockerInstall.addEventListener("click", () => runSingleFlight("open_docker_help:install", () =>
+  invoke("open_docker_help", { target: "install" }).catch(showError)));
+elements.dockerGuide.addEventListener("click", () => runSingleFlight("open_docker_help:guide", () =>
+  invoke("open_docker_help", { target: "guide" }).catch(showError)));
 elements.alwaysOnGotIt.addEventListener("click", dismissAlwaysOnNotice);
 // The same fixed guide as the Docker dialog; the renderer passes no address.
-elements.alwaysOnGuide.addEventListener("click", () => invoke("open_docker_help", { target: "guide" }).catch(showError));
+elements.alwaysOnGuide.addEventListener("click", () => runSingleFlight("open_docker_help:guide", () =>
+  invoke("open_docker_help", { target: "guide" }).catch(showError)));
 elements.dockerProceed.addEventListener("click", () => {
   // Proceeding is not a claim that Docker works: it reveals the launcher with
   // runtime controls disabled and keeps the 30-second check running.

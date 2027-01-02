@@ -1795,3 +1795,328 @@ test("an intro that fails or is dismissed early never leaves the background blan
   assert.equal(early.held(), false);
   assert.deepEqual(early.reveals, []);
 });
+
+// ---------- Usability, accessibility, async-race and frontend safety ----------
+
+function hexToRgb(hex) {
+  const value = hex.replace(/^#/, "");
+  return [0, 2, 4].map(offset => parseInt(value.slice(offset, offset + 2), 16));
+}
+
+function compositeRgba([r, g, b, a], [br, bg, bb]) {
+  return [r * a + br * (1 - a), g * a + bg * (1 - a), b * a + bb * (1 - a)];
+}
+
+function contrastRatio(rgbA, rgbB) {
+  const luminance = rgb => {
+    const [r, g, b] = rgb.map(channel => {
+      const s = channel / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const l1 = luminance(rgbA);
+  const l2 = luminance(rgbB);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+test("light and dark status, label and badge tokens meet WCAG AA contrast (4.5:1)", () => {
+  const css = fs.readFileSync(`${__dirname}/styles.css`, "utf8");
+  const lightBlock = css.match(/:root\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+  const darkBlock = css.match(/:root\[data-color-mode="dark"\]\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
+  const readTokens = block => Object.fromEntries(
+    [...block.matchAll(/(--[\w-]+):\s*(#[0-9a-f]{6})\s*;/gi)].map(match => [match[1], match[2]]),
+  );
+  const light = readTokens(lightBlock);
+  const dark = readTokens(darkBlock);
+  // Worst-case light pane surface: translucent end stop over the dark blue corner.
+  const lightPaneBlue = compositeRgba([237, 252, 251, 0.80], hexToRgb("#082f73"));
+  const lightDisabledBlue = compositeRgba([226, 232, 236, 0.78], lightPaneBlue);
+  for (const token of ["--ink", "--muted", "--accent-ink", "--tag-ready", "--tag-busy", "--tag-error", "--tag-neutral"]) {
+    const ratio = contrastRatio(hexToRgb(light[token]), lightPaneBlue);
+    assert.ok(ratio >= 4.5, `light ${token} (${light[token]}) contrast ${ratio.toFixed(2)}:1 must be >= 4.5:1`);
+  }
+  const disabledRatio = contrastRatio(hexToRgb(light["--disabled-ink"]), lightDisabledBlue);
+  assert.ok(disabledRatio >= 4.5, `light --disabled-ink contrast ${disabledRatio.toFixed(2)}:1 must be >= 4.5:1`);
+  // Downloaded badge tick uses --tag-ready so light mode keeps >= 4.5:1 contrast.
+  assert.match(css, /\.update-badge\.is-downloaded \.update-badge-ring::after\s*\{[^}]*color:\s*var\(--tag-ready\)/);
+  // Dark pane surface over bright metal accent.
+  const darkBase = compositeRgba([7, 11, 14, 0.72], [0, 117, 29]);
+  const darkPane = compositeRgba([23, 52, 64, 0.74], darkBase);
+  for (const token of ["--ink", "--muted", "--dark-focus", "--status-ready", "--dark-ember", "--status-error"]) {
+    const ratio = contrastRatio(hexToRgb(dark[token]), darkPane);
+    assert.ok(ratio >= 4.5, `dark ${token} (${dark[token]}) contrast ${ratio.toFixed(2)}:1 must be >= 4.5:1`);
+  }
+});
+
+test("reduced motion stops button and badge hover lifts and narrow screens unpin the logs toolbar", () => {
+  const css = fs.readFileSync(`${__dirname}/styles.css`, "utf8");
+  const reducedBlock = css.match(/@media \(prefers-reduced-motion: reduce\)\s*\{([\s\S]*)\}\s*$/)?.[1] ?? "";
+  assert.match(reducedBlock, /\.button:hover:not\(:disabled\)[\s\S]*?\.update-badge:hover[\s\S]*?transform:\s*none;/);
+  assert.match(css, /\.button-secondary:focus-visible:not\(:disabled\)[\s\S]*?border-color:\s*var\(--control-hover-border\);/);
+  assert.match(css, /@media \(max-width:\s*680px\)\s*\{[\s\S]*?\.logs-toolbar\s*\{[^}]*position:\s*static;/);
+});
+
+test("index.html labels scrollable regions, update badge and progress bar and starts Quit disabled", () => {
+  const html = fs.readFileSync(`${__dirname}/index.html`, "utf8");
+  assert.match(html, /<button id="stop-runtime-and-quit"[^>]*\bdisabled\b/);
+  assert.match(html, /<progress id="operation-bar"[^>]*\baria-describedby="operation-detail"/);
+  assert.match(html, /<pre id="logs"[^>]*\brole="region"[^>]*\baria-label="Recent runtime logs"/);
+  assert.match(html, /<pre id="update-notes"[^>]*\brole="region"[^>]*\baria-label="Release notes"/);
+  assert.match(html, /<div id="update-badge"[^>]*\brole="region"[^>]*\baria-label="Update notification"/);
+});
+
+test("catalog buttons carry tooltips and unavailable action tooltips explain why then restore", () => {
+  const ui = drawerSetup();
+  ui.run(`
+    defaultTitles.openApp = "Open in app default";
+    defaultTitles.openBrowser = "Open in browser default";
+    defaultTitles.stop = "Stop default";
+    defaultTitles.stopAndQuit = "Quit default";
+    defaultTitles.installUpdate = "Switch default";
+  `);
+  ui.run(`renderUpdate(${JSON.stringify(offer)}); renderStatus({phase: "stopped"});`);
+  const rows = ui.elements.get("#runtime-catalog").children;
+  const choose = rows[1].children[2].children[0];
+  const notes = rows[3].children[2].children[1];
+  assert.equal(choose.title, "Make UA 0.9.2 the update");
+  assert.equal(notes.title, "Open the UA 0.9.0 release notes in your browser");
+  assert.match(ui.elements.get("#open-app").title, /Start Universal Agents first/);
+  assert.match(ui.elements.get("#open-browser").title, /Start Universal Agents first/);
+  assert.match(ui.elements.get("#stop-runtime").title, /not running/);
+  assert.match(ui.elements.get("#stop-runtime-and-quit").title, /Use Close to quit/);
+  assert.match(ui.elements.get("#install-update").title, /acknowledgment switch first/);
+  ui.elements.get("#update-ack").checked = true;
+  ui.run('renderStatus({phase: "ready"})');
+  assert.equal(ui.elements.get("#open-app").title, "Open in app default");
+  assert.equal(ui.elements.get("#open-browser").title, "Open in browser default");
+  assert.equal(ui.elements.get("#stop-runtime").title, "Stop default");
+  assert.equal(ui.elements.get("#stop-runtime-and-quit").title, "Quit default");
+  assert.equal(ui.elements.get("#install-update").title, "Switch default");
+});
+
+test("diagnostics export shows a success status notice instead of a red error alert", async () => {
+  const ui = setup({ download_diagnostics: () => "/tmp/ua-diagnostics.txt" });
+  await ui.elements.get("#download-diagnostics").listeners.click();
+  const noticeEl = ui.elements.get("#notice");
+  assert.equal(noticeEl.hidden, false);
+  assert.equal(noticeEl.textContent, "Diagnostics saved to /tmp/ua-diagnostics.txt");
+  assert.match(noticeEl.className, /notice-success/);
+  assert.equal(noticeEl.getAttribute("role"), "status");
+  // A subsequent error restores alert role and error styling.
+  ui.run('showError("\\u001fFix Docker first.")');
+  assert.equal(noticeEl.className, "notice");
+  assert.equal(noticeEl.getAttribute("role"), "alert");
+});
+
+test("intro traps Tab inside the overlay before and after Click to Begin appears", () => {
+  const ui = introSetup();
+  ui.loaded();
+  assert.equal(ui.document.activeElement, ui.overlay());
+  assert.equal(ui.key("Tab"), true);
+  assert.equal(ui.document.activeElement, ui.overlay());
+  ui.advance(500);
+  ui.word.done();
+  ui.advance(250);
+  assert.equal(ui.document.activeElement, ui.begin());
+  assert.equal(ui.key("Tab"), true);
+  assert.equal(ui.document.activeElement, ui.begin());
+});
+
+test("modals trap Tab/Shift+Tab, Docker gate blocks Escape from background logs and restores focus", () => {
+  const ui = drawerSetup();
+  const wireContainer = (container, nodes) => {
+    container.querySelectorAll = () => nodes;
+    container.contains = target => target === container || nodes.includes(target);
+  };
+  const gate = ui.elements.get("#docker-gate");
+  const installBtn = ui.elements.get("#docker-install");
+  const guideBtn = ui.elements.get("#docker-guide");
+  const proceedBtn = ui.elements.get("#docker-proceed");
+  wireContainer(gate, [installBtn, guideBtn, proceedBtn]);
+
+  // Expand logs, then trigger Docker unavailable so the blocking gate appears.
+  ui.elements.get("#expand-logs").listeners.click();
+  ui.elements.get("#expand-logs").click = () => ui.elements.get("#expand-logs").listeners.click();
+  assert.equal(ui.run('document.body.classList.contains("logs-expanded")'), true);
+  ui.run("applyDockerState(false)");
+  assert.equal(gate.hidden, false);
+  assert.equal(ui.run("document.activeElement"), installBtn);
+
+  // Escape must not collapse expanded logs in the inert launcher behind the gate.
+  ui.key("Escape");
+  assert.equal(gate.hidden, false);
+  assert.equal(ui.run('document.body.classList.contains("logs-expanded")'), true);
+
+  // Shift+Tab on first button wraps to last; Tab on last wraps to first.
+  let prevented = false;
+  ui.key("Tab", { shiftKey: true, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(ui.run("document.activeElement"), proceedBtn);
+  prevented = false;
+  ui.key("Tab", { shiftKey: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(ui.run("document.activeElement"), installBtn);
+
+  // Proceeding closes the dialog and moves focus to the launcher heading.
+  proceedBtn.listeners.click();
+  assert.equal(gate.hidden, true);
+  assert.equal(ui.run("document.activeElement"), ui.elements.get("#launcher-title"));
+
+  // Updates drawer: Shift+Tab from the heading wraps to the last focusable control.
+  ui.run("applyDockerState(true)");
+  const drawer = ui.elements.get("#updates-drawer");
+  const checkBtn = ui.elements.get("#check-updates");
+  const unlistedSwitch = ui.elements.get("#offer-unlisted-runtimes");
+  const drawerTitle = ui.elements.get("#updates-title");
+  drawer.querySelectorAll = () => [checkBtn, unlistedSwitch];
+  drawer.contains = target => target === drawer || target === drawerTitle || target === checkBtn || target === unlistedSwitch;
+  ui.elements.get("#open-updates").listeners.click();
+  assert.equal(ui.run("document.activeElement"), drawerTitle);
+  prevented = false;
+  ui.key("Tab", { shiftKey: true, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(ui.run("document.activeElement"), unlistedSwitch);
+});
+
+test("chooseVersion re-enables the target control before focusing it", async () => {
+  const chosen = { ...offer, latest_version: "0.9.2", review_id: "chosen-digest", image_downloaded: true, releases: offer.releases.slice(1) };
+  const ui = drawerSetup({ review_runtime_version: () => chosen });
+  ui.run(`renderUpdate(${JSON.stringify(offer)})`);
+  let disabledAtFocus = null;
+  const ack = ui.elements.get("#update-ack");
+  const originalFocus = ack.focus.bind(ack);
+  ack.focus = () => { disabledAtFocus = ack.disabled; originalFocus(); };
+  await ui.run('chooseVersion("0.9.2")');
+  assert.equal(disabledAtFocus, false);
+});
+
+test("stale status poll started before Start cannot overwrite the newer Ready status", async () => {
+  let resolveStalePoll;
+  let pollCount = 0;
+  const ui = setup({
+    runtime_status: () => {
+      pollCount += 1;
+      if (pollCount === 1) return new Promise(resolve => { resolveStalePoll = resolve; });
+      return { phase: "ready", ua_version: "0.9.3", detail: "Running" };
+    },
+    start_runtime: () => ({ phase: "ready", ua_version: "0.9.3", detail: "Running" }),
+    integration_status: () => ({ workspace_available: true }),
+    recent_logs: () => "ok",
+  });
+  ui.run('renderIntegration({ workspace_available: true }); applyDockerState(true);');
+  // Start a slow background status poll, and verify a second tick does not overlap it.
+  const stale = ui.run("refreshStatus({ quiet: true })");
+  await new Promise(resolve => setImmediate(resolve));
+  ui.run("refreshStatus({ quiet: true })");
+  assert.equal(ui.calls.filter(call => call.command === "runtime_status").length, 1);
+  // Meanwhile the user starts the runtime, which completes with Ready.
+  await ui.run('runLifecycle("start_runtime")');
+  assert.equal(ui.elements.get("#status-label").textContent, "Running");
+  // Now the earlier poll resolves with Stopped; it must be discarded.
+  resolveStalePoll({ phase: "stopped", ua_version: "0.9.3", detail: "Stopped" });
+  await stale;
+  assert.equal(ui.elements.get("#status-label").textContent, "Running");
+  assert.equal(ui.elements.get("#open-app").disabled, false);
+});
+
+test("stale autostart_status load cannot overwrite a newer set_autostart toggle", async () => {
+  let resolveLoad;
+  const ui = setup({
+    autostart_status: () => new Promise(resolve => { resolveLoad = resolve; }),
+    set_autostart: args => args.enabled,
+  });
+  const toggle = ui.elements.get("#autostart");
+  toggle.checked = true;
+  await toggle.listeners.change();
+  assert.equal(toggle.checked, true);
+  // Initial load resolves late with false; the newer toggle must win.
+  resolveLoad(false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(toggle.checked, true);
+});
+
+test("in-flight guards prevent double-submits and keep diagnostics disabled during operations", async () => {
+  const startResolvers = [];
+  const openResolvers = [];
+  let finishDiag;
+  const ui = setup({
+    start_runtime: () => new Promise(resolve => { startResolvers.push(resolve); }),
+    open_webchat_window: () => new Promise(resolve => { openResolvers.push(resolve); }),
+    download_diagnostics: () => new Promise(resolve => { finishDiag = resolve; }),
+    integration_status: () => ({ workspace_available: true }),
+    recent_logs: () => "ok",
+  });
+  ui.run('renderIntegration({ workspace_available: true }); renderStatus({ phase: "ready", ua_version: "0.9.3" });');
+  const open1 = ui.elements.get("#open-app").listeners.click();
+  const open2 = ui.elements.get("#open-app").listeners.click();
+  openResolvers.forEach(resolve => resolve(null));
+  await Promise.all([open1, open2]);
+  assert.equal(ui.calls.filter(call => call.command === "open_webchat_window").length, 1);
+
+  // Double-firing runLifecycle while busy sends only one start_runtime IPC.
+  ui.run('renderStatus({ phase: "stopped", ua_version: "0.9.3" })');
+  const start1 = ui.run('runLifecycle("start_runtime")');
+  await new Promise(resolve => setImmediate(resolve));
+  const start2 = ui.run('runLifecycle("start_runtime")');
+  assert.equal(ui.calls.filter(call => call.command === "start_runtime").length, 1);
+  startResolvers.forEach(resolve => resolve({ phase: "ready", ua_version: "0.9.3" }));
+  await Promise.all([start1, start2]);
+
+  // Diagnostics finishing while another operation is busy keeps the button disabled.
+  const diag = ui.elements.get("#download-diagnostics").listeners.click();
+  ui.run("setBusy(true)");
+  finishDiag("/tmp/diag.txt");
+  await diag;
+  assert.equal(ui.elements.get("#download-diagnostics").disabled, true);
+});
+
+test("changing log line count during an in-flight log poll queues one follow-up fetch", async () => {
+  const resolvers = [];
+  const ui = setup({
+    recent_logs: () => new Promise(resolve => { resolvers.push(resolve); }),
+  });
+  // Initial load started one recent_logs(250) call.
+  assert.equal(ui.calls.filter(call => call.command === "recent_logs").length, 1);
+  const lines = ui.elements.get("#log-lines");
+  lines.value = "1000";
+  lines.listeners.change();
+  // Still single-flight while the first call is pending.
+  assert.equal(ui.calls.filter(call => call.command === "recent_logs").length, 1);
+  resolvers.shift()("old 250");
+  await new Promise(resolve => setImmediate(resolve));
+  // Immediately follows up once with the newly requested 1000 lines.
+  const logCalls = ui.calls.filter(call => call.command === "recent_logs");
+  assert.equal(logCalls.length, 2);
+  assert.equal(logCalls[1].args.tail, 1000);
+  resolvers.shift()("new 1000");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.elements.get("#logs").textContent, "new 1000");
+});
+
+test("whitespace-only PAT clears the token and explains what is missing without calling Docker", async () => {
+  const ui = setup();
+  ui.elements.get("#registry-user").value = "   ";
+  ui.elements.get("#registry-token").value = "secret-token";
+  await ui.run('authenticateRegistry("pat")');
+  assert.equal(ui.elements.get("#registry-token").value, "");
+  assert.equal(ui.calls.filter(call => call.command === "registry_access").length, 0);
+  assert.match(ui.elements.get("#registry-detail").textContent, /GitHub username/);
+});
+
+test("Read The Docs rejects non-HTTP(S) URLs and dynamic class tokens ignore prototype or injected values", () => {
+  const ui = setup();
+  for (const unsafe of ["javascript:alert(1)", "data:text/html,<b>x</b>", "file:///etc/passwd", "http://127.0.0.1/bad\nurl"]) {
+    ui.run(`renderStatus({ phase: "ready", docs_url: ${JSON.stringify(unsafe)} })`);
+    assert.equal(ui.elements.get("#read-docs").href, "#", unsafe);
+  }
+  ui.run('renderStatus({ phase: "ready", docs_url: "http://127.0.0.1:18090/docs/" })');
+  assert.equal(ui.elements.get("#read-docs").href, "http://127.0.0.1:18090/docs/");
+
+  ui.run('renderStatus({ phase: "constructor" })');
+  assert.equal(ui.elements.get("#status-label").textContent, "constructor");
+  ui.run('renderStatus({ phase: "ready injected-class" })');
+  assert.equal(ui.elements.get("#status-pill").className, "status-text status-neutral");
+  ui.run('renderIntegration({ workspace_available: true, openai_subscription_state: "bad state" })');
+  assert.equal(ui.elements.get("#subscription-badge").className, "mini-badge badge-disconnected");
+});
